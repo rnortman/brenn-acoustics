@@ -1,5 +1,3 @@
-# TODO(publish-to-public-remote): this workflow has never run; the repository
-# has no public remote yet.
 name: CI
 
 on:
@@ -51,10 +49,6 @@ jobs:
       # after the Bazel server has sat idle for minutes, which never happens
       # in this job. If the shared actions-cache budget starts thrashing, bump
       # the key prefixes to start clean.
-      # TODO(efficiency-ci-disk-cache-grows-without-bound): bound the saved
-      # disk cache in the workflow itself.
-      # TODO(efficiency-ci-repo-cache-carries-extracted-toolchains-unbounded):
-      # bound the saved repository cache, extracted repositories included.
       - name: Hash the pin files
         id: pins
         run: echo "hash=${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion', 'tools/scrub/Cargo.lock', 'tools/allthechanges/Cargo.lock') }}" >> "$GITHUB_OUTPUT"

@@ -38,8 +38,6 @@ help:
 # the config, clippy over the repository's own Rust. The tree scan runs last:
 # it is the backstop that sees the whole tracked tree. Every tool is pinned in
 # MODULE.bazel and fetched by checksum, so no step can skip.
-# TODO(dependency-audit-lane): a licence and advisory audit of the dependency
-# graph, through Bazel, as its own target, never run by check.
 .PHONY: check
 check:
 	$(SCRUB) init --check

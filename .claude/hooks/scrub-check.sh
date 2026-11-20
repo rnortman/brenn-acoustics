@@ -3,10 +3,9 @@
 # Exit 2 blocks the write and feeds stderr back to the agent. The hook is
 # registered with onFailure=block, so a missing bazel, a failed build or a
 # timeout also block: this gate never fails open.
-# TODO(errhandling-scrub-hook-locks-out-repair-of-broken-build-files): an edit
-# that breaks a file the scanner's build reads (MODULE.bazel, .bazelversion,
-# .bazelrc, tools/scrub and the like) blocks every later write, the repairing
-# one included; AGENTS.md (Gates) gives the recovery.
+# An edit that breaks a file the scanner's build reads (MODULE.bazel,
+# .bazelversion, .bazelrc, tools/scrub and the like) blocks every later write,
+# the repairing one included; AGENTS.md (Gates) gives the recovery.
 set -u
 cd "$CLAUDE_PROJECT_DIR"
 exec bazel run --noshow_progress --ui_event_filters=-info \

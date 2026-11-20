@@ -113,8 +113,6 @@ http_archive(
 # is Chromium's bullseye amd64 sysroot (glibc 2.31). It is pinned for
 # linux-x86_64 only; on a linux-aarch64 host the LLVM toolchain falls back to
 # the host's own headers and libc.
-# TODO(aarch64-gate-tools-link-host-libc): pin a sysroot for linux-aarch64
-# too, so the gate tools and the tests build there without the host's libc.
 # `dev_dependency`: registration is unconditional, and a module depending on
 # this one brings its own toolchain.
 bazel_dep(name = "toolchains_llvm", version = "1.12.0", dev_dependency = True)
