@@ -10,15 +10,12 @@ status: `README.md`. Read it first.
 
 ## Boundaries
 
-- This repository depends on nothing in brenn-pod, brenn-lab or
-  brenn-pod-experiments. brenn-pod is expected to depend on it, so the
-  opposite would be a cycle.
+- This repository depends on nothing in brenn-voice, brenn-pod, brenn-lab or
+  brenn-pod-experiments. They depend on it, so the opposite would be a cycle.
 - Nothing in it reads or writes a file, a device or the network, binds to
   Python or any other language, or parses a command line, tests included.
   Tests run on signals generated in code. A binding or a harness for this
   crate lives in the repository that needs it.
-- Samples are plain scalar `f32` for now: no SIMD, no fixed point, no
-  embedded target.
 - Invalid input is an error, never coerced: a function states what it
   accepts and refuses the rest.
 
