@@ -9,9 +9,13 @@
 //!   microphone, in whole frames ([`delay::reference_delay`]).
 //! - [`echo`]: a per-microphone echo canceller, fed in blocks
 //!   ([`echo::Canceller`]).
-//! - [`filter`]: a high-pass to put ahead of it ([`filter::HighPass`]).
+//! - [`kalman_echo`]: an echo canceller for several microphones against one
+//!   reference, with one gain shared by all of them, that reports each block
+//!   ([`kalman_echo::KalmanCanceller`]).
+//! - [`filter`]: a high-pass to put ahead of either ([`filter::HighPass`]).
 //!
-//! The three compose as follows. High-pass the reference and each
+//! [`delay`], [`echo`] and [`filter`] compose as follows; [`kalman_echo`]
+//! composes as its own documentation says. High-pass the reference and each
 //! microphone, one [`filter::HighPass`] each. Find the delay once, with
 //! [`delay::reference_delay`] over a span in which the reference sounds.
 //! Pass its `frames`, or 0 when it is negative, as the `echo_delay` of one
@@ -37,5 +41,6 @@ pub mod doa;
 pub mod echo;
 mod fft;
 pub mod filter;
+pub mod kalman_echo;
 #[cfg(test)]
 mod test_signals;

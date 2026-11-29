@@ -42,13 +42,18 @@ impl Complex {
     pub(crate) fn norm(self) -> f32 {
         self.re.hypot(self.im)
     }
+
+    /// `re^2 + im^2`.
+    pub(crate) fn norm_sqr(self) -> f32 {
+        self.re * self.re + self.im * self.im
+    }
 }
 
 /// The forward transform, in place: `X[k] = sum_n x[n] e^(-2 pi i k n / N)`.
 ///
 /// Panics unless the length is a power of two.
 pub(crate) fn forward(data: &mut [Complex]) {
-    transform(data, -1.0);
+    Fft::new(data.len()).forward(data);
 }
 
 /// The inverse transform, in place, scaled by `1 / N`, so that
@@ -56,43 +61,89 @@ pub(crate) fn forward(data: &mut [Complex]) {
 ///
 /// Panics unless the length is a power of two.
 pub(crate) fn inverse(data: &mut [Complex]) {
-    transform(data, 1.0);
-    let scale = 1.0 / data.len() as f32;
-    for value in data.iter_mut() {
-        *value = value.scale(scale);
-    }
+    Fft::new(data.len()).inverse(data);
 }
 
-/// Iterative decimation in time: bit-reversal permutation, then butterflies
-/// of doubling span. `sign` is the sign of the exponent.
-fn transform(data: &mut [Complex], sign: f32) {
-    let n = data.len();
-    assert!(n.is_power_of_two(), "FFT length {n} is not a power of two");
-    if n == 1 {
-        return;
+/// The transforms of one length, with the twiddle factors computed once.
+#[derive(Clone, Debug)]
+pub(crate) struct Fft {
+    len: usize,
+    /// `e^(-2 pi i j / len)` for `j` in `0..len / 2`.
+    twiddles: Vec<Complex>,
+}
+
+impl Fft {
+    /// The transforms of length `len`. Panics unless `len` is a power of
+    /// two.
+    pub(crate) fn new(len: usize) -> Fft {
+        assert!(
+            len.is_power_of_two(),
+            "FFT length {len} is not a power of two"
+        );
+        let step = -2.0 * PI / len as f32;
+        let twiddles = (0..len / 2)
+            .map(|j| {
+                let (sin, cos) = (step * j as f32).sin_cos();
+                Complex::new(cos, sin)
+            })
+            .collect();
+        Fft { len, twiddles }
     }
-    let bits = n.trailing_zeros();
-    for i in 0..n {
-        let j = i.reverse_bits() >> (usize::BITS - bits);
-        if i < j {
-            data.swap(i, j);
+
+    /// The forward transform, in place:
+    /// `X[k] = sum_n x[n] e^(-2 pi i k n / N)`. Panics unless `data` has the
+    /// transform's length.
+    pub(crate) fn forward(&self, data: &mut [Complex]) {
+        self.transform(data, false);
+    }
+
+    /// The inverse transform, in place, scaled by `1 / N`. Panics unless
+    /// `data` has the transform's length.
+    pub(crate) fn inverse(&self, data: &mut [Complex]) {
+        self.transform(data, true);
+        let scale = 1.0 / data.len() as f32;
+        for value in data.iter_mut() {
+            *value = value.scale(scale);
         }
     }
-    let mut span = 2;
-    while span <= n {
-        let half = span / 2;
-        let step = sign * 2.0 * PI / span as f32;
-        for start in (0..n).step_by(span) {
-            for k in 0..half {
-                let (sin, cos) = (step * k as f32).sin_cos();
-                let twiddle = Complex::new(cos, sin);
-                let even = data[start + k];
-                let odd = data[start + k + half].mul(twiddle);
-                data[start + k] = even.add(odd);
-                data[start + k + half] = even.sub(odd);
+
+    /// Iterative decimation in time: bit-reversal permutation, then
+    /// butterflies of doubling span. A span `s` reads the twiddle of index
+    /// `k len / s`; the inverse reads its conjugate.
+    fn transform(&self, data: &mut [Complex], conjugate: bool) {
+        let n = self.len;
+        assert_eq!(
+            data.len(),
+            n,
+            "an FFT of length {n} given {} values",
+            data.len()
+        );
+        if n == 1 {
+            return;
+        }
+        let bits = n.trailing_zeros();
+        for i in 0..n {
+            let j = i.reverse_bits() >> (usize::BITS - bits);
+            if i < j {
+                data.swap(i, j);
             }
         }
-        span *= 2;
+        let mut span = 2;
+        while span <= n {
+            let half = span / 2;
+            let stride = n / span;
+            for start in (0..n).step_by(span) {
+                for k in 0..half {
+                    let twiddle = self.twiddles[k * stride];
+                    let twiddle = if conjugate { twiddle.conj() } else { twiddle };
+                    let even = data[start + k];
+                    let odd = data[start + k + half].mul(twiddle);
+                    data[start + k] = even.add(odd);
+                    data[start + k + half] = even.sub(odd);
+                }
+            }
+            span *= 2;
+        }
     }
 }
 
@@ -129,7 +180,7 @@ mod tests {
 
     #[test]
     fn forward_matches_the_definition() {
-        for n in [1, 2, 4, 8, 16, 64, 256] {
+        for n in [1, 2, 4, 8, 16, 64, 256, 512] {
             let input = signal(n);
             let mut data = input.clone();
             forward(&mut data);

@@ -29,6 +29,13 @@ Three primitives that together cancel a loudspeaker's echo:
 - `brenn_acoustics::echo::Canceller`: a streaming, per-microphone adaptive
   echo canceller.
 
+A second echo canceller, `brenn_acoustics::kalman_echo::KalmanCanceller`, is
+a frequency-domain Kalman filter for several microphones against one
+reference. It needs no rule to slow it while a near-end talker speaks,
+reports each block's power before and after cancellation, and can start from
+a filter given to it. Its gain is taken from the first microphone, which has
+to hear the echo about as loudly as the others.
+
 Beside them, `brenn_acoustics::delay::gcc_phat` is the delay between two
 channels by generalised cross-correlation with the phase transform, to a
 fraction of a frame.
