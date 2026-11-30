@@ -2,10 +2,14 @@
 //! frequency-domain adaptive Kalman filter on a partitioned-block
 //! (multidelay) filter.
 //!
-//! [`KalmanCanceller`] takes the loudspeaker's reference and every
-//! microphone, passed as [`crate::array`] describes, and writes each
-//! microphone with its estimate of the reference's echo taken out. One gain,
-//! computed from microphone 0, drives every microphone's filter.
+//! [`KalmanCanceller`] is a stage on the stage protocol, [`brenn_stage`]. It
+//! reads the loudspeaker's reference, one channel, and the microphones, one
+//! channel each, from two [`FrameSource`]s, and writes each microphone with
+//! its estimate of the reference's echo taken out to a [`FrameSink`]. One
+//! gain, computed from microphone 0, drives every microphone's filter. The
+//! canceller is the stage's state: the caller creates it with
+//! [`KalmanCanceller::new`], owns it and passes it to every call, and a
+//! clone is a snapshot that continues exactly as the original would.
 //!
 //! # The recurrences
 //!
@@ -37,20 +41,31 @@
 //! block, in rotation: the others carry a small part beyond `BLOCK` taps
 //! until their turn.
 //!
-//! **The block and the lag.** [`KalmanCanceller::process`] accepts any cut
-//! of the input: the output depends on the sequence of frames fed and on
-//! where in it [`KalmanCanceller::lost`] and
-//! [`KalmanCanceller::set_filter`] were called, and on nothing else, and a
-//! call of length zero does nothing. Output frame `n` is microphone frame
-//! `n - BLOCK` with the echo estimate taken out; the first `BLOCK` output
-//! frames are zero. A caller that feeds exact blocks still waits one block,
-//! 16 ms at 16 kHz. Blocks sit on a grid counted from the first frame fed,
-//! or from the last `lost`.
+//! **The block and the lag.** [`KalmanCanceller::process`] consumes spans in
+//! order and accepts any cut of the input: the output depends on the
+//! sequence of frames consumed and on where in it [`KalmanCanceller::lost`]
+//! and [`KalmanCanceller::set_filter`] were called, and on nothing else, and
+//! a span of no frames does nothing. Output frame `n` is microphone frame `n`
+//! with the echo estimate taken out. Blocks sit on a grid that starts at the
+//! first span consumed after construction or after `lost`. A block's output
+//! is written when its last frame is consumed, so the output lags the input
+//! by up to `BLOCK - 1` frames, and a caller that consumes exact blocks gets
+//! each one back in the same call. Frames of a block still filling are not
+//! written until it completes or `lost` is called; a block that never
+//! completes is never written.
+//!
+//! **Timing.** [`KalmanCanceller::timing`] states a lag of `BLOCK - 1` and a
+//! context of `partitions * BLOCK`: the reference history the echo estimate
+//! reads. Echo of reference played within it before a start, or before a
+//! `lost`, is not cancelled. The figure is for a canceller that already holds
+//! a filter: the filter it has learned is state, so its output never becomes
+//! independent of where it started, and the time a filter of zeros takes to
+//! converge is not context.
 //!
 //! **The hold.** A block whose own reference frames have a mean square under
 //! `1e-10` adapts nothing: `W` and `Q` stay as they were. It still enters
 //! the reference history, moves the constraint's rotation and updates
-//! `Psi`. A reference of zeros leaves `W` at zero and the output the delayed
+//! `Psi`. A reference of zeros leaves `W` at zero and the output the
 //! microphone exactly.
 //!
 //! **Near end and microphone 0.** The gain falls when microphone 0's error
@@ -77,25 +92,27 @@
 //! of seconds to be followed again. A caller that knows the path moved sets
 //! the filter it reads back with a larger variance.
 //!
-//! **Observations.** The caller's observer is called once per completed
-//! block, during `process`, with an [`Observation`]: the frames fed when the
-//! block completed, whether it was held, and each microphone's mean square
-//! as fed and as it comes out. The block's output frames leave over the next
-//! `BLOCK` frames fed. `10 log10(mic_power / output_power)` is the block's
-//! cancellation depth. `held` says the block's own reference was under the
-//! hold; it does not say the block had no echo: for `P` blocks after
-//! playback stops the echo of what was played is still in the microphones,
-//! is cancelled from the history, and the depth of those blocks is real.
+//! **Observations.** For each block it completes, `process` emits one
+//! [`Message`] of an [`Observation`] per microphone, in microphone order,
+//! each stamped with the microphones' stream and the block's span: whether
+//! the block was held, and the microphone's mean square as consumed and as
+//! written. The bodies are plain `Copy` data, and a call over `n` frames
+//! emits at most `mics * (n / BLOCK + 1)` messages.
+//! `10 log10(mic_power / output_power)` is the block's cancellation depth.
+//! `held` says the block's own reference was under the hold; it does not say
+//! the block had no echo: for `P` blocks after playback stops the echo of
+//! what was played is still in the microphones, is cancelled from the
+//! history, and the depth of those blocks is real.
 //!
-//! **Lost samples.** [`KalmanCanceller::lost`] states that frames were lost
-//! between the last frame fed and the next, a loss of unknown length. Frames
+//! **Lost samples.** [`KalmanCanceller::lost`] states a discontinuity: frames
+//! were lost after the last frame consumed, a loss of unknown length. Frames
 //! waiting in a partial block are cancelled at once with the weights as they
 //! stand, the rest of the block's reference taken as zero, with no
-//! adaptation and no observation. The reference history is cleared, the
-//! weights, `Q` and `Psi` are kept, and the block grid restarts at the next
-//! frame fed. The lag holds across the loss, counted in frames fed. The echo
-//! of what was played before and during the loss is not cancelled after it,
-//! for as long as the path.
+//! adaptation and no observation, and written at their own indices. The
+//! reference history is cleared, the weights, `Q` and `Psi` are kept, and the
+//! next span consumed anchors a new block grid at whatever index it starts,
+//! earlier ones included. The echo of what was played before and during the
+//! loss is not cancelled after it, for as long as the path.
 //!
 //! **A filter as a prior.** [`KalmanCanceller::set_filter`] starts the
 //! canceller from a filter given as `partitions * BLOCK` taps per
@@ -115,8 +132,8 @@
 //!
 //! **Composition.** One [`crate::filter::HighPass`] per channel ahead of the
 //! canceller; the reference delayed only when the echo lags by more than the
-//! filter covers; each output laid over its microphone by
-//! [`KalmanCanceller::output_lag`].
+//! filter covers. The output keeps the microphones' frame indices, so it
+//! lies over its microphone as written.
 //!
 //! **Scale.** The canceller is meant for samples of full scale about 1. A
 //! sample near `f32::MAX`, or taps or a variance of that order, can overflow
@@ -124,8 +141,8 @@
 //!
 //! **Memory.** With `C` microphones and `P` partitions, in bytes: weights
 //! `8 * 257 * C * P`, reference spectra `8 * 257 * P`, `Q` and the gain
-//! `4 * 257 * P` each, the sample lines `1024 * (C + 2)`, and about 10 kB besides. Everything is
-//! allocated at construction.
+//! `4 * 257 * P` each, the sample lines `1024 * (C + 2)`, and about 10 kB
+//! besides. Everything is allocated at construction: no call allocates.
 //!
 //! # References
 //!
@@ -137,8 +154,8 @@
 //! - J.-S. Soo and K. K. Pang, "Multidelay block frequency domain adaptive
 //!   filter", IEEE Trans. ASSP 38 (1990).
 
-use crate::array::{BlockFault, check_block};
 use crate::fft::{Complex, Fft};
+use brenn_stage::{FrameSink, FrameSource, Message, MessageSink, Span, Timing, chunks, write};
 use std::fmt;
 
 /// The block the filter works on, in frames.
@@ -183,13 +200,19 @@ pub enum KalmanError {
     PartitionsOutOfRange { partitions: usize },
     /// `drift` is not finite or not within `(0, 1)`.
     DriftOutOfRange,
-    /// The count of microphone slices, or of filters (one per microphone),
-    /// is not `mics`.
+    /// The microphones' channels, or the count of filters (one per
+    /// microphone), are not `mics`.
     MicCount { expected: usize, got: usize },
-    /// The count of output slices is not `mics`.
+    /// The output's channels are not `mics`.
     OutputCount { expected: usize, got: usize },
-    /// A microphone or output slice differs in length from the reference.
-    LengthMismatch,
+    /// The reference has other than one channel.
+    ReferenceChannels { got: usize },
+    /// A span does not start where the last one consumed ended.
+    NotContinuous { expected: u64, got: u64 },
+    /// A source does not hold the span asked for.
+    NotHeld { asked: Span, held: Span },
+    /// The output has no room for the frames to be written.
+    NoRoom { asked: Span, room: Span },
     /// A sample or a tap is NaN or infinite.
     NonFinite,
     /// A microphone index is not below `mics`.
@@ -219,9 +242,28 @@ impl fmt::Display for KalmanError {
             KalmanError::OutputCount { expected, got } => {
                 write!(f, "{got} outputs given where there are {expected}")
             }
-            KalmanError::LengthMismatch => {
-                write!(f, "a channel's length differs from the reference's")
+            KalmanError::ReferenceChannels { got } => {
+                write!(f, "a reference of {got} channels where there is one")
             }
+            KalmanError::NotContinuous { expected, got } => {
+                write!(f, "a span from frame {got} where frame {expected} is next")
+            }
+            KalmanError::NotHeld { asked, held } => write!(
+                f,
+                "frames {} to {} asked for where {} to {} are held",
+                asked.start(),
+                asked.end(),
+                held.start(),
+                held.end()
+            ),
+            KalmanError::NoRoom { asked, room } => write!(
+                f,
+                "frames {} to {} to write where there is room for {} to {}",
+                asked.start(),
+                asked.end(),
+                room.start(),
+                room.end()
+            ),
             KalmanError::NonFinite => write!(f, "a sample or a tap is not finite"),
             KalmanError::MicOutOfRange { mic, mics } => {
                 write!(f, "microphone {mic} is not below {mics}")
@@ -236,31 +278,20 @@ impl fmt::Display for KalmanError {
     }
 }
 
-impl From<BlockFault> for KalmanError {
-    fn from(fault: BlockFault) -> KalmanError {
-        match fault {
-            BlockFault::MicCount { expected, got } => KalmanError::MicCount { expected, got },
-            BlockFault::LengthMismatch => KalmanError::LengthMismatch,
-            BlockFault::NonFinite => KalmanError::NonFinite,
-        }
-    }
-}
-
 impl std::error::Error for KalmanError {}
 
-/// What one block did, passed to the caller's observer as the block
-/// completes.
+/// What one block did on one microphone, the body of a [`Message`] stamped
+/// with the microphones' stream and the block's span.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Observation<'a> {
-    /// Frames fed when the block completed: the block is the BLOCK frames
-    /// before this count.
-    pub frame: u64,
+pub struct Observation {
+    /// The microphone, below `mics`.
+    pub mic: usize,
     /// The block's reference was under the hold threshold: nothing adapted.
     pub held: bool,
-    /// Per microphone, the mean square of the block as fed.
-    pub mic_power: &'a [f32],
-    /// Per microphone, the mean square of the block as it comes out.
-    pub output_power: &'a [f32],
+    /// The mean square of the microphone's block as consumed.
+    pub mic_power: f32,
+    /// The mean square of the microphone's block as written.
+    pub output_power: f32,
 }
 
 /// A streaming echo canceller for several microphones against one
@@ -279,14 +310,16 @@ pub struct KalmanCanceller {
     reference_line: Vec<f32>,
     /// The previous block's reference frames.
     previous_reference: Vec<f32>,
-    /// Per microphone, `BLOCK` slots: slots below `fill` hold the frames fed
-    /// into the current block, the others the previous block's output not
-    /// yet written out.
+    /// Per microphone, `BLOCK` slots: slots below `fill` hold the frames
+    /// consumed into the current block.
     mic_lines: Vec<f32>,
     /// Frames in the current block.
     fill: usize,
-    /// Frames fed in all.
-    fed: u64,
+    /// The frame the next span must start at, once anchored.
+    next: u64,
+    /// Whether a span has been consumed since construction or the last
+    /// `lost`: if not, the next span anchors the block grid.
+    anchored: bool,
     /// Blocks completed, held ones included: the constraint's rotation.
     block: u64,
     /// The last `P` reference spectra, a ring of `BINS` each.
@@ -337,7 +370,8 @@ impl KalmanCanceller {
             previous_reference: vec![0.0; BLOCK],
             mic_lines: vec![0.0; mics * BLOCK],
             fill: 0,
-            fed: 0,
+            next: 0,
+            anchored: false,
             block: 0,
             spectra: vec![Complex::ZERO; partitions * BINS],
             newest: 0,
@@ -352,88 +386,176 @@ impl KalmanCanceller {
         })
     }
 
-    /// The frames by which the output lags the microphones: [`BLOCK`],
-    /// whatever the configuration.
-    pub fn output_lag(&self) -> usize {
-        BLOCK
+    /// The stage's lag, `BLOCK - 1`, and its context, `partitions * BLOCK`,
+    /// as the [module documentation](self) states them.
+    pub fn timing(&self) -> Timing {
+        Timing {
+            lag: BLOCK as u64 - 1,
+            context: (self.config.partitions * BLOCK) as u64,
+        }
     }
 
-    /// Feeds frames, continuing from the previous call: `reference`, one
-    /// slice per microphone in `mics`, and one slice per microphone in `out`
-    /// to write, every slice of the reference's length. `observe` is called
-    /// once for each block the call completes, in order.
+    /// Consumes `span` of `reference`, one channel, and of `mics`, one
+    /// channel per microphone, continuing from the last span consumed, and
+    /// writes to `out`, one channel per microphone, every block the call
+    /// completes, at the microphones' own frame indices. For each block
+    /// completed it emits one message per microphone, in microphone order,
+    /// stamped with `mics.stream()` and the block's span; a call over `n`
+    /// frames emits at most `mics * (n / BLOCK + 1)`.
     ///
-    /// Refuses a count of microphone or output slices that is not `mics`, a
-    /// slice whose length differs from the reference's, and a sample that is
-    /// not finite in the reference or a microphone, before anything changes:
-    /// the canceller, `out` and the observer are untouched.
+    /// Returns the span written: from the start of the first block the call
+    /// completes to the end of the last, empty when none completes. A span of
+    /// no frames returns at once, having checked and changed nothing.
+    ///
+    /// Refuses, in this order and before anything changes (the canceller,
+    /// `out` and `messages` are untouched): microphones of other than `mics`
+    /// channels, an output of other than `mics` channels, a reference of
+    /// other than one channel, a span that does not start where the last one
+    /// ended (unless it is the first since construction or `lost`), a source
+    /// that does not hold the span, an output without room for the frames
+    /// to be written, and a sample in the span that is not finite.
     pub fn process(
         &mut self,
-        reference: &[f32],
-        mics: &[&[f32]],
-        out: &mut [&mut [f32]],
-        mut observe: impl FnMut(&Observation<'_>),
-    ) -> Result<(), KalmanError> {
+        reference: &(impl FrameSource<f32> + ?Sized),
+        mics: &(impl FrameSource<f32> + ?Sized),
+        span: Span,
+        out: &mut (impl FrameSink<f32> + ?Sized),
+        messages: &mut impl MessageSink<Message<Observation>>,
+    ) -> Result<Span, KalmanError> {
+        if span.is_empty() {
+            return Ok(span);
+        }
         let count = self.config.mics;
-        let len = check_block(mics, count)?;
-        if out.len() != count {
-            return Err(KalmanError::OutputCount {
+        if mics.channels() != count {
+            return Err(KalmanError::MicCount {
                 expected: count,
-                got: out.len(),
+                got: mics.channels(),
             });
         }
-        if reference.len() != len || out.iter().any(|o| o.len() != len) {
-            return Err(KalmanError::LengthMismatch);
+        if out.channels() != count {
+            return Err(KalmanError::OutputCount {
+                expected: count,
+                got: out.channels(),
+            });
         }
-        if !reference.iter().all(|x| x.is_finite()) {
+        if reference.channels() != 1 {
+            return Err(KalmanError::ReferenceChannels {
+                got: reference.channels(),
+            });
+        }
+        if self.anchored && span.start() != self.next {
+            return Err(KalmanError::NotContinuous {
+                expected: self.next,
+                got: span.start(),
+            });
+        }
+        for held in [reference.held(), mics.held()] {
+            if !held.contains(&span) {
+                return Err(KalmanError::NotHeld { asked: span, held });
+            }
+        }
+        // Unanchored, `fill` is zero and the grid starts at the span.
+        let block_start = span.start() - self.fill as u64;
+        let completed = (self.fill as u64 + span.len()) / BLOCK as u64;
+        let written = span_of(block_start, completed * BLOCK as u64);
+        if !written.is_empty() && !out.room().contains(&written) {
+            return Err(KalmanError::NoRoom {
+                asked: written,
+                room: out.room(),
+            });
+        }
+        if !all_finite(reference, 1, span) || !all_finite(mics, count, span) {
             return Err(KalmanError::NonFinite);
         }
-        for n in 0..len {
-            let slot = self.fill;
-            self.reference_line[slot] = reference[n];
-            for (c, (mic, out)) in mics.iter().zip(out.iter_mut()).enumerate() {
-                out[n] = std::mem::replace(&mut self.mic_lines[c * BLOCK + slot], mic[n]);
+
+        self.anchored = true;
+        let stream = mics.stream();
+        let mut at = span.start();
+        while at < span.end() {
+            let fill = self.fill;
+            let take = ((BLOCK - fill) as u64).min(span.end() - at);
+            let piece = span_of(at, take);
+            let range = fill..fill + take as usize;
+            copy_from(reference, 0, piece, &mut self.reference_line[range.clone()]);
+            for c in 0..count {
+                let line = &mut self.mic_lines[c * BLOCK..(c + 1) * BLOCK];
+                copy_from(mics, c, piece, &mut line[range.clone()]);
             }
-            self.fill += 1;
-            self.fed += 1;
+            self.fill += take as usize;
+            at += take;
             if self.fill == BLOCK {
                 self.fill = 0;
                 let held = self.complete_block();
-                observe(&Observation {
-                    frame: self.fed,
-                    held,
-                    mic_power: &self.mic_power,
-                    output_power: &self.output_power,
-                });
+                let block = span_of(at - BLOCK as u64, BLOCK as u64);
+                for c in 0..count {
+                    write(
+                        out,
+                        c,
+                        block.start(),
+                        &self.mic_lines[c * BLOCK..(c + 1) * BLOCK],
+                    );
+                    messages.emit(Message {
+                        stream,
+                        span: block,
+                        body: Observation {
+                            mic: c,
+                            held,
+                            mic_power: self.mic_power[c],
+                            output_power: self.output_power[c],
+                        },
+                    });
+                }
             }
         }
-        Ok(())
+        self.next = span.end();
+        Ok(written)
     }
 
-    /// States that frames were lost between the last frame fed and the next.
-    /// Frames waiting in a partial block are cancelled at once with the
-    /// weights as they stand and leave over the next frames fed, after the
-    /// previous block's; the reference history is cleared; the weights, `Q`
-    /// and `Psi` are kept; the block grid restarts at the next frame fed.
-    /// Called twice, or before anything is fed, it changes nothing further.
-    pub fn lost(&mut self) {
+    /// States a discontinuity: frames were lost after the last frame
+    /// consumed. Frames waiting in a partial block are cancelled at once with
+    /// the weights as they stand and written to `out` at their own indices;
+    /// the returned span is theirs, empty when none waited. The reference
+    /// history is cleared; the weights, `Q` and `Psi` are kept; the next span
+    /// consumed anchors a new block grid at whatever index it starts. Emits
+    /// no message. Called twice, or before anything is consumed, it writes
+    /// nothing and changes nothing further.
+    ///
+    /// Refuses an output of other than `mics` channels, and an output
+    /// without room for the waiting frames, before anything changes.
+    pub fn lost(&mut self, out: &mut (impl FrameSink<f32> + ?Sized)) -> Result<Span, KalmanError> {
+        let count = self.config.mics;
+        if out.channels() != count {
+            return Err(KalmanError::OutputCount {
+                expected: count,
+                got: out.channels(),
+            });
+        }
         let fill = self.fill;
+        let written = span_of(self.next - fill as u64, fill as u64);
+        if !written.is_empty() && !out.room().contains(&written) {
+            return Err(KalmanError::NoRoom {
+                asked: written,
+                room: out.room(),
+            });
+        }
         if fill > 0 {
             self.reference_line[fill..].fill(0.0);
             self.push_reference_spectrum();
-            for c in 0..self.config.mics {
+            for c in 0..count {
                 self.estimate(c);
-                let line = &mut self.mic_lines[c * BLOCK..(c + 1) * BLOCK];
-                for (x, y) in line[..fill].iter_mut().zip(&self.scratch[BLOCK..]) {
+                let line = &mut self.mic_lines[c * BLOCK..c * BLOCK + fill];
+                for (x, y) in line.iter_mut().zip(&self.scratch[BLOCK..]) {
                     *x -= y.re;
                 }
-                line.rotate_left(fill);
+                write(out, c, written.start(), line);
             }
-            self.fill = 0;
         }
+        self.fill = 0;
+        self.anchored = false;
         self.reference_line.fill(0.0);
         self.previous_reference.fill(0.0);
         self.spectra.fill(Complex::ZERO);
+        Ok(written)
     }
 
     /// Writes microphone `mic`'s filter to `taps`, `partitions * BLOCK` of
@@ -690,6 +812,31 @@ impl KalmanCanceller {
     }
 }
 
+/// The `len` frames from `start`, which the caller knows end within `u64`.
+fn span_of(start: u64, len: u64) -> Span {
+    Span::new(start, start + len).expect("a span's end is not before its start")
+}
+
+/// Whether every sample of `span` in channels `0..channels` of `source` is
+/// finite.
+fn all_finite(source: &(impl FrameSource<f32> + ?Sized), channels: usize, span: Span) -> bool {
+    (0..channels).all(|c| chunks(source, c, span).all(|piece| piece.iter().all(|x| x.is_finite())))
+}
+
+/// Copies `span` of `channel` of `source` into `line`, `span.len()` values.
+fn copy_from(
+    source: &(impl FrameSource<f32> + ?Sized),
+    channel: usize,
+    span: Span,
+    line: &mut [f32],
+) {
+    let mut at = 0;
+    for piece in chunks(source, channel, span) {
+        line[at..at + piece.len()].copy_from_slice(piece);
+        at += piece.len();
+    }
+}
+
 /// Fills `scratch`, `M` values, with the full spectrum whose bins
 /// `0..=BLOCK` are `bins`, the rest their conjugates.
 fn hermitian(scratch: &mut [Complex], bins: &[Complex]) {
@@ -714,6 +861,7 @@ mod tests {
         amplified, bits, convolve, gain_db, low_passed, mean_square, noise_below, power_db, sum,
         test_path, white,
     };
+    use brenn_stage::{Planar, PlanarMut, StreamKey};
 
     const FS: usize = 16000;
     const BULK: usize = 40;
@@ -735,14 +883,14 @@ mod tests {
     }
 
     // TODO(reuse-kalman-tests-copy-echo-test-helpers): `frames`, `room`,
-    // `out_span`, `over_noise` and `delayed` repeat the echo canceller's
-    // test helpers with another lag.
+    // `out_span` and `over_noise` repeat the echo canceller's test helpers
+    // without its lag.
     fn frames(seconds: f64) -> usize {
         (seconds * FS as f64).round() as usize
     }
 
-    /// A scene of `seconds`, with `BLOCK` frames more so that the output for
-    /// the last microphone frame exists.
+    /// A scene of `seconds`, with `BLOCK` frames more so that the block
+    /// holding the last frame of `seconds` completes.
     fn scene_len(seconds: f64) -> usize {
         frames(seconds) + BLOCK
     }
@@ -761,7 +909,11 @@ mod tests {
         taps
     }
 
-    /// An observation, owned, with the powers' bits.
+    /// The stream the tests' microphones are of.
+    const MICS: StreamKey = StreamKey(7);
+
+    /// A block's observations, folded from its per-microphone messages,
+    /// owned, with the powers' bits.
     #[derive(Debug, PartialEq)]
     struct Seen {
         frame: u64,
@@ -770,19 +922,119 @@ mod tests {
         output_power: Vec<u32>,
     }
 
-    impl Seen {
-        fn of(observation: &Observation<'_>) -> Seen {
-            Seen {
-                frame: observation.frame,
-                held: observation.held,
-                mic_power: bits(observation.mic_power),
-                output_power: bits(observation.output_power),
-            }
+    /// Folds `message` into `seen`: microphone 0 opens a block, the others
+    /// join the last, and every message of a block carries its span and
+    /// hold.
+    fn fold(seen: &mut Vec<Seen>, message: Message<Observation>) {
+        let Message { stream, span, body } = message;
+        assert_eq!(stream, MICS);
+        assert_eq!(span.len(), BLOCK as u64);
+        if body.mic == 0 {
+            seen.push(Seen {
+                frame: span.end(),
+                held: body.held,
+                mic_power: Vec::new(),
+                output_power: Vec::new(),
+            });
+        }
+        let last = seen.last_mut().expect("microphone 0 comes first");
+        assert_eq!((last.frame, last.held), (span.end(), body.held));
+        assert_eq!(last.mic_power.len(), body.mic);
+        last.mic_power.push(body.mic_power.to_bits());
+        last.output_power.push(body.output_power.to_bits());
+    }
+
+    /// A source or sink that hands out pieces of at most `most` frames of the
+    /// one it wraps, breaking at multiples of `most` in the stream's indices,
+    /// as a ring wraps.
+    struct Pieces<S> {
+        inner: S,
+        most: u64,
+    }
+
+    impl<S> Pieces<S> {
+        fn cut(&self, span: Span) -> Span {
+            let to_break = self.most - span.start() % self.most;
+            let end = span.end().min(span.start().saturating_add(to_break));
+            Span::new(span.start(), end).unwrap()
         }
     }
 
-    /// Feeds `reference` and `mics` over `range` in one call, writing the
-    /// outputs over the same range and recording the observations.
+    impl<S: FrameSource<f32>> FrameSource<f32> for Pieces<S> {
+        fn stream(&self) -> StreamKey {
+            self.inner.stream()
+        }
+        fn channels(&self) -> usize {
+            self.inner.channels()
+        }
+        fn held(&self) -> Span {
+            self.inner.held()
+        }
+        fn chunk(&self, channel: usize, span: Span) -> &[f32] {
+            self.inner.chunk(channel, self.cut(span))
+        }
+    }
+
+    impl<S: FrameSink<f32>> FrameSink<f32> for Pieces<S> {
+        fn channels(&self) -> usize {
+            self.inner.channels()
+        }
+        fn room(&self) -> Span {
+            self.inner.room()
+        }
+        fn chunk_mut(&mut self, channel: usize, span: Span) -> &mut [f32] {
+            let span = self.cut(span);
+            self.inner.chunk_mut(channel, span)
+        }
+    }
+
+    /// Slices of `vectors`.
+    fn views(vectors: &[Vec<f32>]) -> Vec<&[f32]> {
+        vectors.iter().map(|v| v.as_slice()).collect()
+    }
+
+    /// Slices of `vectors`, to write.
+    fn views_mut(vectors: &mut [Vec<f32>]) -> Vec<&mut [f32]> {
+        vectors.iter_mut().map(|v| v.as_mut_slice()).collect()
+    }
+
+    /// Consumes frames `range` of `reference` and `mics`, each holding the
+    /// frames from 0 on, writing the outputs at the same indices into
+    /// `outs` and folding the messages into `seen`; through sources and a
+    /// sink handing out pieces of at most `most` frames. Returns the span
+    /// written.
+    #[allow(clippy::too_many_arguments)]
+    fn feed_in_pieces(
+        canceller: &mut KalmanCanceller,
+        reference: &[f32],
+        mics: &[Vec<f32>],
+        outs: &mut [Vec<f32>],
+        range: std::ops::Range<usize>,
+        seen: &mut Vec<Seen>,
+        most: u64,
+    ) -> Span {
+        let reference = [reference];
+        let mics = views(mics);
+        let mut out_views = views_mut(outs);
+        let reference = Pieces {
+            inner: Planar::new(StreamKey(1), 0, &reference).unwrap(),
+            most,
+        };
+        let mics = Pieces {
+            inner: Planar::new(MICS, 0, &mics).unwrap(),
+            most,
+        };
+        let mut out = Pieces {
+            inner: PlanarMut::new(0, &mut out_views).unwrap(),
+            most,
+        };
+        let span = Span::new(range.start as u64, range.end as u64).unwrap();
+        canceller
+            .process(&reference, &mics, span, &mut out, &mut |m| fold(seen, m))
+            .unwrap()
+    }
+
+    /// As [`feed_in_pieces`], every span read and written in one piece.
     fn feed_range(
         canceller: &mut KalmanCanceller,
         reference: &[f32],
@@ -790,53 +1042,73 @@ mod tests {
         outs: &mut [Vec<f32>],
         range: std::ops::Range<usize>,
         seen: &mut Vec<Seen>,
-    ) {
-        let views: Vec<&[f32]> = mics.iter().map(|m| &m[range.clone()]).collect();
-        let mut out_views: Vec<&mut [f32]> =
-            outs.iter_mut().map(|o| &mut o[range.clone()]).collect();
-        canceller
-            .process(&reference[range.clone()], &views, &mut out_views, |o| {
-                seen.push(Seen::of(o))
-            })
-            .unwrap();
+    ) -> Span {
+        feed_in_pieces(canceller, reference, mics, outs, range, seen, u64::MAX)
     }
 
-    /// The outputs of `canceller` over the whole of `mics`, fed in one call,
-    /// and the observations.
+    /// Calls `lost` with the output vectors `outs`, frames from 0 on, as the
+    /// sink, in pieces of at most `most` frames. Returns the span written.
+    fn lost_in_pieces(canceller: &mut KalmanCanceller, outs: &mut [Vec<f32>], most: u64) -> Span {
+        let mut out_views = views_mut(outs);
+        let mut out = Pieces {
+            inner: PlanarMut::new(0, &mut out_views).unwrap(),
+            most,
+        };
+        canceller.lost(&mut out).unwrap()
+    }
+
+    /// As [`lost_in_pieces`], in one piece.
+    fn lost_into(canceller: &mut KalmanCanceller, outs: &mut [Vec<f32>]) -> Span {
+        lost_in_pieces(canceller, outs, u64::MAX)
+    }
+
+    /// The outputs of `canceller` over the whole of `mics`, frames from
+    /// `first` on, consumed in one call, and the observations. The outputs
+    /// hold frames from the start of the partial block `first` falls in, if
+    /// any, else from `first`, to the end of the input.
+    fn feed_at(
+        canceller: &mut KalmanCanceller,
+        first: usize,
+        reference: &[f32],
+        mics: &[Vec<f32>],
+    ) -> (Vec<Vec<f32>>, Vec<Seen>) {
+        let len = reference.len();
+        let reference = [reference];
+        let mics = views(mics);
+        let fill = canceller.fill;
+        let mut outs = vec![vec![0.0; fill + len]; mics.len()];
+        let mut out_views = views_mut(&mut outs);
+        let mut seen = Vec::new();
+        let first = first as u64;
+        canceller
+            .process(
+                &Planar::new(StreamKey(1), first, &reference).unwrap(),
+                &Planar::new(MICS, first, &mics).unwrap(),
+                Span::new(first, first + len as u64).unwrap(),
+                &mut PlanarMut::new(first - fill as u64, &mut out_views).unwrap(),
+                &mut |m| fold(&mut seen, m),
+            )
+            .unwrap();
+        (outs, seen)
+    }
+
+    /// [`feed_at`] from frame 0.
     fn feed(
         canceller: &mut KalmanCanceller,
         reference: &[f32],
         mics: &[Vec<f32>],
     ) -> (Vec<Vec<f32>>, Vec<Seen>) {
-        let mut outs = vec![vec![0.0; reference.len()]; mics.len()];
-        let mut seen = Vec::new();
-        feed_range(
-            canceller,
-            reference,
-            mics,
-            &mut outs,
-            0..reference.len(),
-            &mut seen,
-        );
-        (outs, seen)
+        feed_at(canceller, 0, reference, mics)
     }
 
-    /// The output frames that carry the microphone's frames over
-    /// `[start, end)` seconds.
+    /// The output frames over `[start, end)` seconds.
     fn out_span(out: &[f32], start: f64, end: f64) -> &[f32] {
-        &out[frames(start) + BLOCK..frames(end) + BLOCK]
+        &out[frames(start)..frames(end)]
     }
 
-    /// The output's power over the noise's on the same microphone frames, dB.
+    /// The output's power over the noise's on the same frames, dB.
     fn over_noise(out: &[f32], noise: &[f32], start: f64, end: f64) -> f64 {
         power_db(out_span(out, start, end)) - power_db(&noise[frames(start)..frames(end)])
-    }
-
-    /// The microphone frame `n - BLOCK`, zero before the start.
-    fn delayed(mic: &[f32]) -> Vec<f32> {
-        let mut out = vec![0.0; mic.len()];
-        out[BLOCK..].copy_from_slice(&mic[..mic.len() - BLOCK]);
-        out
     }
 
     /// A white reference through `room(200, 2)`, noise 20 dB below the echo,
@@ -959,8 +1231,8 @@ mod tests {
         let noise = noise_below(&echo, 20.0, 14);
         let mic = sum(&echo, &noise);
         let (outs, _) = feed(&mut canceller(1), &reference, std::slice::from_ref(&mic));
-        let silent = frames(2.0) + BLOCK;
-        assert_eq!(bits(&outs[0][..silent]), bits(&delayed(&mic)[..silent]));
+        let silent = frames(2.0);
+        assert_eq!(bits(&outs[0][..silent]), bits(&mic[..silent]));
         let late = over_noise(&outs[0], &noise, 12.0, 14.0);
         assert!(late <= 1.5, "over [12, 14] {late} dB over the noise");
     }
@@ -1096,7 +1368,7 @@ mod tests {
         let mut canceller = canceller(2);
         let (outs, seen) = feed(&mut canceller, &vec![0.0; len], &mics);
         for (out, mic) in outs.iter().zip(&mics) {
-            assert_eq!(bits(out), bits(&delayed(mic)));
+            assert_eq!(bits(out), bits(mic));
         }
         assert!(canceller.weights.iter().all(|w| *w == Complex::ZERO));
         assert_eq!(seen.len(), len / BLOCK);
@@ -1115,16 +1387,37 @@ mod tests {
         let (outs, seen) = feed(&mut canceller, &reference, std::slice::from_ref(&mic));
         assert!(seen.iter().all(|s| s.held));
         assert!(canceller.weights.iter().all(|w| *w == Complex::ZERO));
-        assert_eq!(bits(&outs[0]), bits(&delayed(&mic)));
+        assert_eq!(bits(&outs[0]), bits(&mic));
     }
 
     #[test]
     fn the_output_lag() {
         let (reference, mic, _) = white_scene(0.1, 43);
+        let mics = [mic];
         let mut canceller = canceller(1);
-        assert_eq!(canceller.output_lag(), BLOCK);
-        let (outs, _) = feed(&mut canceller, &reference, &[mic]);
-        assert!(outs[0][..BLOCK].iter().all(|x| x.to_bits() == 0));
+        assert_eq!(
+            canceller.timing(),
+            Timing {
+                lag: BLOCK as u64 - 1,
+                context: TAPS as u64
+            }
+        );
+        let mut outs = vec![vec![7.0f32; reference.len()]];
+        let mut seen = Vec::new();
+        let mut run = |canceller: &mut KalmanCanceller, range| {
+            feed_range(canceller, &reference, &mics, &mut outs, range, &mut seen)
+        };
+        let block = |k: u64| Span::new(k * BLOCK as u64, (k + 1) * BLOCK as u64).unwrap();
+        assert_eq!(run(&mut canceller, 0..300), block(0));
+        assert_eq!(run(&mut canceller, 300..700), block(1));
+        assert_eq!(run(&mut canceller, 700..760), Span::new(512, 512).unwrap());
+        assert_eq!(run(&mut canceller, 760..760), Span::new(760, 760).unwrap());
+        assert_eq!(seen.iter().map(|s| s.frame).collect::<Vec<_>>(), [256, 512]);
+        // The first block, under a filter of zeros, is the microphone
+        // unchanged at its own indices.
+        assert_eq!(bits(&outs[0][..BLOCK]), bits(&mics[0][..BLOCK]));
+        assert!(outs[0][..512].iter().all(|x| *x != 7.0));
+        assert!(outs[0][512..].iter().all(|x| *x == 7.0));
     }
 
     /// Where the cut test calls `lost` and `set_filter`.
@@ -1146,12 +1439,15 @@ mod tests {
         (reference, mics)
     }
 
-    /// The cut test's run: the scene fed in calls of `sizes`, cycled, with
-    /// `lost` before frame `LOST_AT` and `set_filter` before `SET_AT`.
+    /// The cut test's run: the scene consumed in calls of `sizes`, cycled,
+    /// through sources and a sink handing out pieces of at most `most`
+    /// frames, with `lost` before frame `LOST_AT` and `set_filter` before
+    /// `SET_AT`. The span after `lost` starts where the loss was stated.
     fn cut_run(
         reference: &[f32],
         mics: &[Vec<f32>],
         sizes: &[usize],
+        most: u64,
     ) -> (Vec<Vec<f32>>, Vec<Seen>) {
         let filter = as_filter(&room(250.0, 7));
         let mut canceller = canceller(2);
@@ -1166,16 +1462,17 @@ mod tests {
                     end = event;
                 }
             }
-            feed_range(
+            feed_in_pieces(
                 &mut canceller,
                 reference,
                 mics,
                 &mut outs,
                 start..end,
                 &mut seen,
+                most,
             );
             if start < end && end == LOST_AT {
-                canceller.lost();
+                lost_in_pieces(&mut canceller, &mut outs, most);
             }
             if start < end && end == SET_AT {
                 canceller.set_filter(&[&filter, &filter], 1e-3).unwrap();
@@ -1188,22 +1485,35 @@ mod tests {
     #[test]
     fn any_cut_gives_the_same_output() {
         let (reference, mics) = cut_scene();
-        let (whole, whole_seen) = cut_run(&reference, &mics, &[reference.len()]);
+        let (whole, whole_seen) = cut_run(&reference, &mics, &[reference.len()], u64::MAX);
         assert_eq!(
             whole_seen.len(),
             (LOST_AT / BLOCK) + (reference.len() - LOST_AT) / BLOCK
         );
         let irregular = [0, 1, 1023, 0, 5000, 17, 0, 160, 2048, 3];
-        let cuts: [&[usize]; 6] = [&[1], &[7], &[256], &[320], &[1024], &irregular];
-        for sizes in cuts {
-            let (outs, seen) = cut_run(&reference, &mics, sizes);
-            for (m, (out, want)) in outs.iter().zip(&whole).enumerate() {
+        let cuts: [&[usize]; 7] = [
+            &[reference.len()],
+            &[1],
+            &[7],
+            &[256],
+            &[320],
+            &[1024],
+            &irregular,
+        ];
+        for most in [u64::MAX, 7] {
+            for sizes in cuts {
+                let (outs, seen) = cut_run(&reference, &mics, sizes, most);
+                for (m, (out, want)) in outs.iter().zip(&whole).enumerate() {
+                    assert!(
+                        bits(out) == bits(want),
+                        "microphone {m}: cut {sizes:?}, pieces of {most}, differs from one call"
+                    );
+                }
                 assert!(
-                    bits(out) == bits(want),
-                    "microphone {m}: cut {sizes:?} differs from one call"
+                    seen == whole_seen,
+                    "cut {sizes:?}, pieces of {most}: observations differ"
                 );
             }
-            assert!(seen == whole_seen, "cut {sizes:?}: observations differ");
         }
     }
 
@@ -1220,39 +1530,24 @@ mod tests {
                 sum(&echo, &white(len, 1e-5, 47 + m as u64))
             })
             .collect();
-        let mut canceller = canceller(2);
-        let mut seen = Vec::new();
-        let mut outs = vec![vec![0.0; len]; 2];
-        let views: Vec<&[f32]> = mics.iter().map(|m| m.as_slice()).collect();
-        let mut out_views: Vec<&mut [f32]> = outs.iter_mut().map(|o| o.as_mut_slice()).collect();
-        canceller
-            .process(&reference, &views, &mut out_views, |o| {
-                seen.push((
-                    o.frame,
-                    o.held,
-                    o.mic_power.to_vec(),
-                    o.output_power.to_vec(),
-                ))
-            })
-            .unwrap();
+        let (outs, seen) = feed(&mut canceller(2), &reference, &mics);
         assert_eq!(seen.len(), len / BLOCK);
-        assert!(seen.iter().any(|s| s.1) && seen.iter().any(|s| !s.1));
-        let close = |got: f32, want: f64| (f64::from(got) - want).abs() <= 1e-5 * want;
-        for (k, (frame, held, mic_power, output_power)) in seen.iter().enumerate() {
+        assert!(seen.iter().any(|s| s.held) && seen.iter().any(|s| !s.held));
+        let close =
+            |got: u32, want: f64| (f64::from(f32::from_bits(got)) - want).abs() <= 1e-5 * want;
+        for (k, s) in seen.iter().enumerate() {
             let block = k * BLOCK..(k + 1) * BLOCK;
-            assert_eq!(*frame, ((k + 1) * BLOCK) as u64);
+            assert_eq!(s.frame, ((k + 1) * BLOCK) as u64);
             assert_eq!(
-                *held,
+                s.held,
                 mean_square(&reference[block.clone()]) < 1e-10,
                 "block {k}"
             );
             for m in 0..2 {
                 let fed = mean_square(&mics[m][block.clone()]);
-                assert!(close(mic_power[m], fed), "block {k} microphone {m}");
-                if (k + 2) * BLOCK <= len {
-                    let out = mean_square(&outs[m][block.start + BLOCK..block.end + BLOCK]);
-                    assert!(close(output_power[m], out), "block {k} output {m}");
-                }
+                assert!(close(s.mic_power[m], fed), "block {k} microphone {m}");
+                let out = mean_square(&outs[m][block.clone()]);
+                assert!(close(s.output_power[m], out), "block {k} output {m}");
             }
         }
     }
@@ -1264,7 +1559,9 @@ mod tests {
         let (plain, plain_seen) = feed(&mut canceller(1), &reference, &mics);
 
         let mut told = canceller(1);
-        told.lost();
+        let mut untouched = vec![vec![7.0f32; reference.len()]];
+        assert!(lost_into(&mut told, &mut untouched).is_empty());
+        assert!(untouched[0].iter().all(|x| *x == 7.0));
         assert_eq!(feed(&mut told, &reference, &mics), (plain, plain_seen));
 
         let half = 5000;
@@ -1281,7 +1578,7 @@ mod tests {
                 &mut seen,
             );
             for _ in 0..times {
-                canceller.lost();
+                lost_into(&mut canceller, &mut outs);
             }
             feed_range(
                 &mut canceller,
@@ -1309,30 +1606,48 @@ mod tests {
             let mic = sum(&echo, &noise);
             (reference, mic, noise)
         };
+        let mics = [mic];
         let mut canceller = canceller(1);
-        let (_, before) = feed(&mut canceller, &reference[..at], &[mic[..at].to_vec()]);
+        let mut outs = vec![vec![0.0; reference.len()]];
+        let mut before = Vec::new();
+        feed_range(
+            &mut canceller,
+            &reference,
+            &mics,
+            &mut outs,
+            0..at,
+            &mut before,
+        );
         assert_eq!(before.last().map(|s| s.frame), Some(frames(12.0) as u64));
 
         let weights = bits_of(&canceller.weights);
         let variance = bits(&canceller.variance);
-        canceller.lost();
+        let waiting = Span::new(frames(12.0) as u64, at as u64).unwrap();
+        assert_eq!(lost_into(&mut canceller, &mut outs), waiting);
         assert!(bits_of(&canceller.weights) == weights);
         assert!(bits(&canceller.variance) == variance);
 
-        let (outs, after) = feed(
+        let mut after = Vec::new();
+        feed_range(
             &mut canceller,
-            &reference[resume..],
-            &[mic[resume..].to_vec()],
+            &reference,
+            &mics,
+            &mut outs,
+            resume..reference.len(),
+            &mut after,
         );
         let out = &outs[0];
-        assert_eq!(after.first().map(|s| s.frame), Some((at + BLOCK) as u64));
-        let last_fed = power_db(&out[..BLOCK]) - power_db(&noise[at - BLOCK..at]);
+        assert_eq!(
+            after.first().map(|s| s.frame),
+            Some((resume + BLOCK) as u64)
+        );
+        let last_fed = power_db(&out[at - BLOCK..at]) - power_db(&noise[at - BLOCK..at]);
         assert!(
             last_fed <= 1.5,
             "the last block fed before the loss: {last_fed} dB over the noise"
         );
         let (start, end) = (1536, FS);
-        let settled = power_db(&out[start + BLOCK..end + BLOCK])
+        let settled = power_db(&out[resume + start..resume + end])
             - power_db(&noise[resume + start..resume + end]);
         assert!(
             settled <= 1.5,
@@ -1343,14 +1658,16 @@ mod tests {
     #[test]
     fn lost_samples_clear_the_history() {
         let (mut canceller, _, _) = converged();
-        canceller.lost();
+        lost_into(&mut canceller, &mut [vec![0.0; scene_len(12.0)]]);
         let mic = white(frames(1.0), 1e-3, 49);
+        // The span after the loss starts below the frames already consumed.
         let (outs, seen) = feed(
             &mut canceller,
             &vec![0.0; mic.len()],
             std::slice::from_ref(&mic),
         );
-        assert_eq!(bits(&outs[0][BLOCK..]), bits(&delayed(&mic)[BLOCK..]));
+        let done = mic.len() / BLOCK * BLOCK;
+        assert_eq!(bits(&outs[0][..done]), bits(&mic[..done]));
         assert!(seen.iter().all(|s| s.held));
     }
 
@@ -1421,7 +1738,8 @@ mod tests {
             let mics: Vec<Vec<f32>> = paths.iter().map(|p| convolve(&reference, p)).collect();
             let (whole, whole_seen) = feed(&mut start(&paths), &reference, &mics);
             for (m, (out, mic)) in whole.iter().zip(&mics).enumerate() {
-                let depth = power_db(&mic[..mic.len() - BLOCK]) - power_db(&out[BLOCK..]);
+                let depth =
+                    power_db(&mic[..mic.len() - BLOCK]) - power_db(&out[..out.len() - BLOCK]);
                 assert!(
                     depth >= 60.0,
                     "{partitions} partitions, microphone {m}: {depth} dB under the microphone"
@@ -1461,10 +1779,12 @@ mod tests {
         }
     }
 
-    /// Feeds `canceller` and `control` the same scene and asserts their
-    /// outputs and observations are bit-identical.
+    /// Feeds `canceller` and `control` the same scene, from the frame where
+    /// `canceller` would continue, and asserts their outputs and
+    /// observations are bit-identical.
     fn assert_runs_alike(canceller: &mut KalmanCanceller, control: &mut KalmanCanceller) {
         let mics = canceller.config.mics;
+        let first = canceller.next as usize;
         let reference = white(frames(0.5), REFERENCE_POWER, 50);
         let inputs: Vec<Vec<f32>> = (0..mics)
             .map(|m| {
@@ -1472,12 +1792,69 @@ mod tests {
                 sum(&echo, &white(reference.len(), 1e-5, 51 + m as u64))
             })
             .collect();
-        let (outs, seen) = feed(canceller, &reference, &inputs);
-        let (want, want_seen) = feed(control, &reference, &inputs);
+        let (outs, seen) = feed_at(canceller, first, &reference, &inputs);
+        let (want, want_seen) = feed_at(control, first, &reference, &inputs);
         for (out, want) in outs.iter().zip(&want) {
             assert!(bits(out) == bits(want), "outputs differ");
         }
         assert!(seen == want_seen, "observations differ");
+    }
+
+    #[test]
+    fn a_clone_taken_mid_block_continues_as_the_original() {
+        let mut canceller = running();
+        assert!(canceller.fill > 0);
+        let mut control = canceller.clone();
+        assert_runs_alike(&mut canceller, &mut control);
+    }
+
+    #[test]
+    fn lost_refuses_writes_the_waiting_frames_and_lets_a_span_start_lower() {
+        let mut canceller = running();
+        let control = canceller.clone();
+        let next = canceller.next;
+        let waiting = Span::new(next - canceller.fill as u64, next).unwrap();
+        let len = next as usize + BLOCK;
+        let mut one = vec![vec![7.0f32; len]];
+        assert_eq!(
+            canceller.lost(&mut PlanarMut::new(0, &mut views_mut(&mut one)).unwrap()),
+            Err(KalmanError::OutputCount {
+                expected: 2,
+                got: 1
+            })
+        );
+        let mut short = vec![vec![7.0f32; next as usize - 1]; 2];
+        let room = Span::new(0, next - 1).unwrap();
+        assert_eq!(
+            canceller.lost(&mut PlanarMut::new(0, &mut views_mut(&mut short)).unwrap()),
+            Err(KalmanError::NoRoom {
+                asked: waiting,
+                room
+            })
+        );
+        assert!(one.iter().chain(&short).flatten().all(|x| *x == 7.0));
+        assert_runs_alike(&mut canceller.clone(), &mut control.clone());
+
+        let mut outs = vec![vec![7.0f32; len]; 2];
+        assert_eq!(lost_into(&mut canceller, &mut outs), waiting);
+        for out in &outs {
+            let range = waiting.start() as usize..waiting.end() as usize;
+            assert!(out[range.clone()].iter().all(|x| *x != 7.0));
+            assert!(
+                out[..range.start]
+                    .iter()
+                    .chain(&out[range.end..])
+                    .all(|x| *x == 7.0)
+            );
+        }
+        assert!(lost_into(&mut canceller, &mut outs).is_empty());
+
+        let reference = white(BLOCK, REFERENCE_POWER, 55);
+        let mics = vec![white(BLOCK, 1e-3, 56); 2];
+        let (_, seen) = feed_at(&mut canceller, 10, &reference, &mics);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].frame, 10 + BLOCK as u64);
+        assert_eq!(canceller.next, 10 + BLOCK as u64);
     }
 
     /// A two-microphone canceller part way through a white scene, partial
@@ -1560,94 +1937,137 @@ mod tests {
     fn invalid_blocks_are_refused_and_change_nothing() {
         let mut canceller = running();
         let mut control = canceller.clone();
+        let next = canceller.next;
+        let block_start = next - canceller.fill as u64;
         let len = 300;
         let reference = white(len, REFERENCE_POWER, 53);
         let mic = white(len, 1e-3, 54);
-        let short = &mic[..len - 1];
-        let mut bad_reference = Vec::new();
-        let mut bad_mic = Vec::new();
+
+        /// The reference's and the microphones' channels and first frames,
+        /// the output's channels and first frame, the span's first frame,
+        /// and the error.
+        struct Case {
+            reference: Vec<Vec<f32>>,
+            reference_first: u64,
+            mics: Vec<Vec<f32>>,
+            mics_first: u64,
+            outputs: usize,
+            out_first: u64,
+            start: u64,
+            error: KalmanError,
+        }
+        let base = |error| Case {
+            reference: vec![reference.clone()],
+            reference_first: next,
+            mics: vec![mic.clone(), mic.clone()],
+            mics_first: next,
+            outputs: 2,
+            out_first: block_start,
+            start: next,
+            error,
+        };
+        let end = next + len as u64;
+        let asked = Span::new(next, end).unwrap();
+        let mut cases = vec![
+            Case {
+                mics: vec![mic.clone()],
+                ..base(KalmanError::MicCount {
+                    expected: 2,
+                    got: 1,
+                })
+            },
+            Case {
+                outputs: 3,
+                ..base(KalmanError::OutputCount {
+                    expected: 2,
+                    got: 3,
+                })
+            },
+            Case {
+                reference: vec![reference.clone(); 2],
+                ..base(KalmanError::ReferenceChannels { got: 2 })
+            },
+            Case {
+                start: next + 1,
+                ..base(KalmanError::NotContinuous {
+                    expected: next,
+                    got: next + 1,
+                })
+            },
+            Case {
+                reference_first: next + 1,
+                ..base(KalmanError::NotHeld {
+                    asked,
+                    held: Span::new(next + 1, end + 1).unwrap(),
+                })
+            },
+            Case {
+                mics_first: next - 1,
+                ..base(KalmanError::NotHeld {
+                    asked,
+                    held: Span::new(next - 1, end - 1).unwrap(),
+                })
+            },
+            Case {
+                out_first: next,
+                ..base(KalmanError::NoRoom {
+                    asked: Span::new(block_start, block_start + BLOCK as u64).unwrap(),
+                    room: Span::new(next, next + 2 * BLOCK as u64).unwrap(),
+                })
+            },
+        ];
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut signal = reference.clone();
             signal[200] = value;
-            bad_reference.push(signal);
+            cases.push(Case {
+                reference: vec![signal],
+                ..base(KalmanError::NonFinite)
+            });
             let mut signal = mic.clone();
             signal[10] = value;
-            bad_mic.push(signal);
+            cases.push(Case {
+                mics: vec![mic.clone(), signal],
+                ..base(KalmanError::NonFinite)
+            });
         }
-        /// The reference, the microphones, the count and length of the last
-        /// of the outputs, and the error.
-        type Case<'a> = (&'a [f32], Vec<&'a [f32]>, usize, usize, KalmanError);
-        let mut cases: Vec<Case<'_>> = vec![
-            (
-                &reference,
-                vec![&mic],
-                2,
-                len,
-                KalmanError::MicCount {
-                    expected: 2,
-                    got: 1,
-                },
-            ),
-            (
-                &reference,
-                vec![&mic, &mic],
-                3,
-                len,
-                KalmanError::OutputCount {
-                    expected: 2,
-                    got: 3,
-                },
-            ),
-            (
-                &reference,
-                vec![short, short],
-                2,
-                len,
-                KalmanError::LengthMismatch,
-            ),
-            (
-                &reference,
-                vec![&mic, short],
-                2,
-                len,
-                KalmanError::LengthMismatch,
-            ),
-            (
-                &reference,
-                vec![&mic, &mic],
-                2,
-                len + 1,
-                KalmanError::LengthMismatch,
-            ),
-        ];
-        for signal in &bad_reference {
-            cases.push((signal, vec![&mic, &mic], 2, len, KalmanError::NonFinite));
-        }
-        for signal in &bad_mic {
-            cases.push((
-                &reference,
-                vec![&mic, signal],
-                2,
-                len,
-                KalmanError::NonFinite,
-            ));
-        }
-        for (reference, mics, outputs, out_len, error) in cases {
-            let mut outs = vec![vec![7.0f32; len]; outputs];
-            outs[outputs - 1] = vec![7.0; out_len];
-            let mut out_views: Vec<&mut [f32]> =
-                outs.iter_mut().map(|o| o.as_mut_slice()).collect();
+        for case in cases {
+            let reference = views(&case.reference);
+            let mics = views(&case.mics);
+            let mut outs = vec![vec![7.0f32; 2 * BLOCK]; case.outputs];
+            let mut out_views = views_mut(&mut outs);
+            let error = case.error;
             let mut called = false;
             assert_eq!(
-                canceller.process(reference, &mics, &mut out_views, |_| called = true),
+                canceller.process(
+                    &Planar::new(StreamKey(1), case.reference_first, &reference).unwrap(),
+                    &Planar::new(MICS, case.mics_first, &mics).unwrap(),
+                    Span::new(case.start, end).unwrap(),
+                    &mut PlanarMut::new(case.out_first, &mut out_views).unwrap(),
+                    &mut |_: Message<Observation>| called = true,
+                ),
                 Err(error)
             );
-            assert!(!called, "{error:?}: the observer was called");
+            assert!(!called, "{error:?}: a message was emitted");
             assert!(
                 outs.iter().flatten().all(|x| *x == 7.0),
                 "{error:?}: an output was written"
             );
         }
+
+        // A span of no frames returns at once, unchecked.
+        let empty = Span::new(next + 5, next + 5).unwrap();
+        let nothing: [&[f32]; 0] = [];
+        let mut no_outs: [&mut [f32]; 0] = [];
+        assert_eq!(
+            canceller.process(
+                &Planar::new(StreamKey(1), 0, &nothing).unwrap(),
+                &Planar::new(MICS, 0, &nothing).unwrap(),
+                empty,
+                &mut PlanarMut::new(0, &mut no_outs).unwrap(),
+                &mut |_: Message<Observation>| panic!("a message was emitted"),
+            ),
+            Ok(empty)
+        );
         assert_runs_alike(&mut canceller, &mut control);
     }
 }

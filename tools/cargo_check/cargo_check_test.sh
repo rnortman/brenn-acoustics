@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Copies Cargo.toml and the crate's sources into the test's temporary
-# directory, where cargo may write target/ and Cargo.lock, and runs the pinned
-# cargo's `check --offline --all-targets` on them with the pinned rustc and
-# the toolchain's own sysroot from runfiles.
+# Copies the workspace's manifests and its crates' sources into the test's
+# temporary directory, at their paths in the repository, where cargo may
+# write target/ and Cargo.lock, and runs the pinned cargo's
+# `check --offline --workspace --all-targets` on them with the pinned rustc
+# and the toolchain's own sysroot from runfiles.
 set -euo pipefail
 
 cargo="$PWD/$CARGO"
@@ -34,4 +35,4 @@ export CARGO_HOME="$TEST_TMPDIR/cargo-home"
 mkdir -p "$CARGO_HOME"
 cd /
 
-"$cargo" check --offline --all-targets --manifest-path "$work/Cargo.toml"
+"$cargo" check --offline --workspace --all-targets --manifest-path "$work/Cargo.toml"

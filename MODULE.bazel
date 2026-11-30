@@ -1,8 +1,9 @@
 """brenn-acoustics' Bazel module graph.
 
-The crate's build needs rules_rust and the Rust toolchain, and nothing else; a
-module that depends on this one sees the library `@brenn_acoustics//:brenn_acoustics`
-and nothing more. Everything the gate uses is a dev dependency: the LLVM C
+The crates' build needs rules_rust and the Rust toolchain, and nothing else; a
+module that depends on this one sees two libraries,
+`@brenn_acoustics//:brenn_acoustics` and `@brenn_acoustics//brenn_stage`, and
+nothing more. Everything the gate uses is a dev dependency: the LLVM C
 toolchain and its sysroot, the shell rules, buildifier, gitleaks and the two
 gate tools' crate hubs. Every tool is pinned and fetched by checksum, so on
 linux x86_64 a build needs nothing from the host but bazelisk.

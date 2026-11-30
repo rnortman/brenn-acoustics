@@ -1,7 +1,8 @@
-"""Holds the Cargo manifest to the Bazel build.
+"""Holds the Cargo manifests to the Bazel build.
 
 `cargo_check_test` runs the pinned toolchain's cargo, `cargo check --offline
---all-targets`, over a copy of `Cargo.toml` and the sources the Bazel build
+--workspace --all-targets`, over a copy of the workspace's two manifests,
+`Cargo.toml` and `brenn_stage/Cargo.toml`, and the sources the Bazel build
 lists, so a manifest Cargo rejects, or a crate that builds under Bazel and not
 under Cargo, fails the default check. It needs no linker and no network, and runs no host cargo.
 """
@@ -14,13 +15,14 @@ sh_test(
     srcs = ["cargo_check_test.sh"],
     data = [
         "//:cargo_sources",
+        "//brenn_stage:cargo_sources",
         "@rules_rust//rust/toolchain:current_cargo_files",
         "@rules_rust//rust/toolchain:current_rust_stdlib_files",
         "@rules_rust//rust/toolchain:current_rustc_files",
     ],
     env = {
         "CARGO": "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
-        "CARGO_SOURCES": "$(rootpaths //:cargo_sources)",
+        "CARGO_SOURCES": "$(rootpaths //:cargo_sources) $(rootpaths //brenn_stage:cargo_sources)",
         "RUSTC": "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
         "RUST_STD": "$(rootpaths @rules_rust//rust/toolchain:current_rust_stdlib_files)",
     },

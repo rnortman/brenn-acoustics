@@ -35,19 +35,32 @@ host, and the gate never will.
   If a tool is genuinely impractical to bring in through Bazel, pick a
   different tool, and if that is not possible either, surface it as a
   decision rather than adding a host dependency.
-- The crate is `//:brenn_acoustics`, in the root `BUILD.bazel`. Its sources
-  are listed there by name: a new source file is added to `SRCS`. The root
-  package loads only rules_rust, so a module depending on this one loads it
-  without the gate's tools; the gate's other targets live under `tools/`.
+- The repository holds two crates. `//:brenn_acoustics`, in the root
+  `BUILD.bazel`, is the algorithms. `//brenn_stage`, in `brenn_stage/`, is the
+  stage protocol: the spans, frame access, messages and timing a stage of an
+  audio pipeline is written in, and the conventions it follows, so that any
+  glue can call any stage. Each crate's sources are listed by name in its
+  `BUILD.bazel`: a new source file is added to its `SRCS`. Both packages load
+  only rules_rust, so a module depending on this one loads them without the
+  gate's tools; the gate's other targets live under `tools/`.
 - `MODULE.bazel` declares rules_rust and the Rust toolchain as ordinary
   dependencies and everything else as a dev dependency, so a dependant sees
-  a Rust library and nothing more.
-- The crate has no third-party dependency. It owns its small FFT, private to
-  the crate, so replacing it changes no interface.
-- `Cargo.toml` exists for Cargo consumers. `//tools/cargo_check:cargo_check_test`
-  runs the pinned toolchain's `cargo check --offline --all-targets` over it
-  and the sources the Bazel build lists, so the two descriptions stay equal.
-  That test is the only place cargo runs.
+  two Rust libraries and nothing more.
+- `brenn_acoustics` depends on `brenn_stage` and on nothing else, and
+  `brenn_stage` on nothing; neither has a third-party dependency.
+  `brenn_acoustics` owns its small FFT, private to the crate, so replacing it
+  changes no interface.
+- A stage added or reworked here follows `brenn_stage`'s conventions, stated
+  in its module documentation, and carries a no-allocation test: a test
+  binary of its own with a counting global allocator, as
+  `tests/kalman_no_alloc.rs`. `kalman_echo` is on the protocol; `echo`,
+  `beam`, `filter`, `delay` and `doa` are still on slice interfaces.
+- The Cargo manifests exist for Cargo consumers: the root `Cargo.toml` is a
+  workspace whose members are the root package and `brenn_stage`, each crate
+  with its own manifest. `//tools/cargo_check:cargo_check_test` runs the
+  pinned toolchain's `cargo check --offline --workspace --all-targets` over
+  them and the sources the Bazel build lists, so the two descriptions stay
+  equal. That test is the only place cargo runs.
 - The repository's Rust is held to rustfmt by a test in the default check and
   to clippy, every warning an error, under `make check`'s lint config.
 - The two gate tools, `//tools/scrub` (the secret scanner) and

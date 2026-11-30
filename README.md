@@ -34,7 +34,8 @@ a frequency-domain Kalman filter for several microphones against one
 reference. It needs no rule to slow it while a near-end talker speaks,
 reports each block's power before and after cancellation, and can start from
 a filter given to it. Its gain is taken from the first microphone, which has
-to hear the echo about as loudly as the others.
+to hear the echo about as loudly as the others. It is a stage on the stage
+protocol below, and allocates nothing after construction.
 
 Beside them, `brenn_acoustics::delay::gcc_phat` is the delay between two
 channels by generalised cross-correlation with the phase transform, to a
@@ -50,6 +51,14 @@ to the one nearest that direction.
 Nothing yet follows a delay that changes, and nothing models a loudspeaker's
 distortion.
 
+A second crate, `brenn_stage`, is the stage protocol: the vocabulary a stage
+of an audio pipeline is written in (a span of frame indices, read and write
+access to a stream's frames in pieces, messages stamped with the stream and
+span they describe, and a stage's delay and look-back) and the conventions a
+stage follows, so that thin glue can call any stage. It has no dependency;
+`brenn_acoustics` depends on it. The Kalman canceller is on it; the other
+algorithms above still take and return plain slices.
+
 ## Building
 
 Bazel is the build. On linux x86_64 a fresh clone needs bazelisk (as
@@ -60,8 +69,9 @@ make setup   # once per clone: wires the git hooks
 make check   # the gate
 ```
 
-`make help` lists every target. The crate also has a `Cargo.toml`, for Cargo
-consumers; a test in the default check holds it to the Bazel build.
+`make help` lists every target. The two crates also have Cargo manifests, in
+one Cargo workspace rooted at `Cargo.toml`, for Cargo consumers; a test in
+the default check holds them to the Bazel build.
 
 ## Licence
 

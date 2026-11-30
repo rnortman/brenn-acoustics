@@ -1,0 +1,9 @@
+[package]
+name = "brenn-stage"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The stage protocol: spans, frame access, messages and timing for sans-I/O audio stages."
+
+[lib]
+path = "src/lib.rs"

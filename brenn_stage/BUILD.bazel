@@ -1,0 +1,45 @@
+"""The stage protocol crate: `//brenn_stage`, its unit tests and its format check.
+
+This package loads only rules_rust, so a module depending on this one loads it
+with none of the gate's dev dependencies. Sources are listed by name; a new
+source file is added here.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+SRCS = [
+    "src/frames.rs",
+    "src/lib.rs",
+    "src/planar.rs",
+    "src/tests.rs",
+]
+
+# The Cargo build's inputs, for //tools/cargo_check:cargo_check_test.
+filegroup(
+    name = "cargo_sources",
+    srcs = ["Cargo.toml"] + SRCS,
+    visibility = ["//tools/cargo_check:__pkg__"],
+)
+
+rust_library(
+    name = "brenn_stage",
+    srcs = SRCS,
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "brenn_stage_test",
+    size = "small",
+    crate = ":brenn_stage",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":brenn_stage",
+        ":brenn_stage_test",
+    ],
+)

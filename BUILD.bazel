@@ -1,4 +1,4 @@
-"""The crate: `//:brenn_acoustics`, its unit tests and its format check.
+"""The crate: `//:brenn_acoustics`, its tests and its format check.
 
 This package loads only rules_rust, so a module depending on this one loads it
 with none of the gate's dev dependencies. The gate's other targets live under
@@ -28,7 +28,10 @@ exports_files(
 # The Cargo build's inputs, for //tools/cargo_check:cargo_check_test.
 filegroup(
     name = "cargo_sources",
-    srcs = ["Cargo.toml"] + SRCS,
+    srcs = [
+        "Cargo.toml",
+        "tests/kalman_no_alloc.rs",
+    ] + SRCS,
     visibility = ["//tools/cargo_check:__pkg__"],
 )
 
@@ -38,6 +41,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
+    deps = ["//brenn_stage"],
 )
 
 rust_test(
@@ -53,11 +57,29 @@ rust_test(
     ],
 )
 
+# The canceller allocates nothing per call. A counting global allocator needs
+# a test binary of its own. Built as the unit tests are.
+rust_test(
+    name = "kalman_no_alloc_test",
+    size = "small",
+    srcs = ["tests/kalman_no_alloc.rs"],
+    edition = "2024",
+    rustc_flags = [
+        "-Copt-level=3",
+        "-Cdebug-assertions=on",
+    ],
+    deps = [
+        ":brenn_acoustics",
+        "//brenn_stage",
+    ],
+)
+
 rustfmt_test(
     name = "rustfmt_test",
     size = "small",
     targets = [
         ":brenn_acoustics",
         ":brenn_acoustics_test",
+        ":kalman_no_alloc_test",
     ],
 )

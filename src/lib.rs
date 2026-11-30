@@ -11,7 +11,10 @@
 //!   ([`echo::Canceller`]).
 //! - [`kalman_echo`]: an echo canceller for several microphones against one
 //!   reference, with one gain shared by all of them, that reports each block
-//!   ([`kalman_echo::KalmanCanceller`]).
+//!   ([`kalman_echo::KalmanCanceller`]). It is a stage on the stage protocol,
+//!   the `brenn_stage` crate: it reads and writes frames through
+//!   `brenn_stage::FrameSource` and `brenn_stage::FrameSink` and reports
+//!   through messages. The other modules take and return plain slices.
 //! - [`filter`]: a high-pass to put ahead of either ([`filter::HighPass`]).
 //!
 //! [`delay`], [`echo`] and [`filter`] compose as follows; [`kalman_echo`]
