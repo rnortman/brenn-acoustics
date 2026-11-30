@@ -32,10 +32,11 @@ const MAX_LENGTH: f32 = 1024.0;
 pub enum ArrayError {
     /// The count of microphones is not within 2..=64.
     MicsOutOfRange { mics: usize },
-    /// The spacing is not finite and above zero.
+    /// The spacing, in frames of the microphones' clock, is not finite and
+    /// above zero.
     SpacingOutOfRange,
-    /// The line is longer than 1024 frames from its first microphone to its
-    /// last.
+    /// The line is longer than 1024 frames of the microphones' clock from its
+    /// first microphone to its last.
     TooLong,
 }
 
@@ -62,8 +63,15 @@ impl std::error::Error for ArrayError {}
 /// Microphones evenly spaced on a line.
 ///
 /// `spacing` is the time sound takes from one microphone to the next along
-/// the line, in frames: 33 mm at 16 kHz is 1.54. The caps on the count and on
-/// the line's length bound every allocation the crate makes from an array.
+/// the line, in frames of the microphones' clock, computed at that clock's
+/// nominal rate: 33 mm at a nominal 16 kHz is 1.54. The caps on the count and
+/// on the line's length bound every allocation the crate makes from an array.
+///
+/// A stage built from an array assumes every microphone channel is on that
+/// one clock and that the clock runs at its nominal rate to within what the
+/// geometry tolerates: a clock 100 parts per million off moves the figure by
+/// that fraction. The spacing is a property of the array and the nominal rate
+/// and is not re-derived from a measured rate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LineArray {
     mics: usize,
@@ -92,7 +100,8 @@ impl LineArray {
         self.mics
     }
 
-    /// The time from one microphone to the next, in frames.
+    /// The time from one microphone to the next, in frames of the
+    /// microphones' clock at its nominal rate.
     pub fn spacing(&self) -> f32 {
         self.spacing
     }

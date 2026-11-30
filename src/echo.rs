@@ -13,7 +13,8 @@ const SLOW_RATIO: f32 = 4.0;
 const SLOW_SHARE: f32 = 0.125;
 
 /// How a [`Canceller`] is built. There is no default; the values the
-/// crate's tests hold it at, for 16 kHz and samples of full scale 1, are
+/// crate's tests hold it at, for a nominal 16 kHz and samples of full scale 1,
+/// are
 /// `taps` 1024, `lead` 32, `step` 0.1 and `floor` 1e-6, with `echo_delay`
 /// as [`crate::delay::reference_delay`] measures it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,6 +139,17 @@ impl std::error::Error for EchoError {}
 /// history, twice over; there is no cap. A history the allocator refuses is
 /// an error, but an allocator that overcommits memory can accept one it
 /// cannot later supply.
+///
+/// **Clocks.** The reference and the microphone blocks are one clock, one
+/// epoch, index for index. `taps`, `lead`, `echo_delay` and the output lag
+/// are frames of that clock; the canceller reads no rate. Since `n` counts
+/// frames from the first one ever fed, the canceller assumes its clock never
+/// breaks and no epoch ends for as long as it lives, and has no operation to
+/// be told otherwise: a break means a new canceller and a lost filter. It
+/// makes that assumption and need not: a stage on the protocol keeps what it
+/// has learned across a discontinuity.
+// TODO(stages-not-on-protocol-echo-filter-delay): no discontinuity
+// operation; the canceller assumes an unbroken clock in one epoch.
 #[derive(Clone, Debug)]
 pub struct Canceller {
     config: CancellerConfig,
@@ -225,6 +237,10 @@ impl Canceller {
     /// output, and a block of length zero does nothing. Blocks of different
     /// lengths and a sample that is not finite in either are refused before
     /// anything changes, leaving the canceller and `mic` as they were.
+    ///
+    /// The two blocks are the same frames of one clock in one epoch, index
+    /// for index, and follow the last block fed with no frame missing
+    /// between.
     pub fn process(&mut self, reference: &[f32], mic: &mut [f32]) -> Result<(), EchoError> {
         if reference.len() != mic.len() {
             return Err(EchoError::LengthMismatch {

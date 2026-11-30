@@ -8,6 +8,7 @@ source file is added here.
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
 
 SRCS = [
+    "src/clock.rs",
     "src/cursor.rs",
     "src/frames.rs",
     "src/lib.rs",

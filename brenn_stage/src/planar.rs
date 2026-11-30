@@ -3,6 +3,10 @@
 use crate::{FrameSink, FrameSource, Span, StreamKey};
 
 /// Why [`Planar::new`] or [`PlanarMut::new`] refused its slices.
+///
+/// `Overflow::first` is a frame index of the stream's clock in one epoch;
+/// `len` and the lengths are counts of frames. Nothing else of clocks: a
+/// refusal is of a construction and has nothing to do at a break.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanarError {
     /// The channels are not all of one length.
@@ -80,6 +84,12 @@ fn range(whole: Span, span: Span) -> core::ops::Range<usize> {
 /// A [`FrameSource`] over one slice per channel, all of one length, the first
 /// frame of each at index `first` of the stream `stream`. Every span is read
 /// in one piece.
+///
+/// Its indices are frames of `stream`'s clock in one epoch; it names no
+/// epoch, which glue holds beside its [`crate::StreamClocks`]. The caller
+/// vouches that the slices are those frames, one after another with none
+/// lost between; as with any source, it does not mark a break and its caller
+/// knows where one is.
 #[derive(Clone, Copy, Debug)]
 pub struct Planar<'a, T> {
     stream: StreamKey,
@@ -126,6 +136,10 @@ impl<T> FrameSource<T> for Planar<'_, T> {
 ///
 /// It borrows the list of channels for `'a` and the channels themselves for
 /// `'b`, so one list can serve a new sink for every call.
+///
+/// Built from a first index and no stream: as any [`FrameSink`], its indices
+/// are the stage's output stream's, and it is not told of a break and does
+/// nothing at one.
 #[derive(Debug)]
 pub struct PlanarMut<'a, 'b, T> {
     room: Span,

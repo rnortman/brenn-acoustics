@@ -9,6 +9,10 @@ use crate::{FrameSink, FrameSource, Span, StreamKey};
 /// It serves to drive a stage through the pieces a ring would hand it, and
 /// to adapt a source or sink to a stage that must be fed in short pieces.
 /// With `most` at `u64::MAX` it cuts nothing. It allocates nothing.
+///
+/// It keeps the wrapped stream's key, clock and epoch, and `most` is a count
+/// of frames. Its cuts are not breaks, and it does nothing at one: it holds
+/// what the wrapped source or sink holds.
 #[derive(Clone, Debug)]
 pub struct Pieces<S> {
     inner: S,

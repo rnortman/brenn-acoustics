@@ -10,6 +10,15 @@
 //! [`crate::filter`] and [`crate::echo`]. The analysis length is a
 //! [`DirectionConfig::window`] of frames, and a reading's place in the stream
 //! is the span of its message: the frames it describes.
+//!
+//! **Clocks.** One input stream, so one clock: every microphone channel is a
+//! channel of it, and the array's spacing is in frames of that clock at its
+//! nominal rate. Readings are stamped with the microphones' stream and the
+//! window's span, indices of that clock in one epoch, naming no epoch.
+//! `window` and `hop` are frames of that clock; the stage reads no rate, and
+//! the seconds and hertz in this documentation are at a nominal 16 kHz. A
+//! reading is a function of its window's frames alone, so it does not depend
+//! on the epoch.
 
 use crate::array::LineArray;
 use crate::delay::{spectrum_into, unit_phasor};
@@ -20,18 +29,19 @@ use std::f64::consts::PI;
 use std::fmt;
 
 /// The shortest and longest analysis windows accepted, in frames. The cap
-/// bounds the history a [`Direction`] keeps: 65 536 frames is 4 s at 16 kHz.
+/// bounds the history a [`Direction`] keeps: 65 536 frames is 4 s at a
+/// nominal 16 kHz.
 const MIN_WINDOW: usize = 8;
 const MAX_WINDOW: usize = 1 << 16;
 
 /// How [`Direction`] reads its microphones. There is no default.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectionConfig {
-    /// The analysis length in frames: a power of two from 8 to 65 536. The
-    /// tested value is 1024.
+    /// The analysis length in frames of the microphones' clock: a power of
+    /// two from 8 to 65 536. The tested value is 1024.
     pub window: usize,
-    /// The interval between readings in frames, from 1 to `window`. The
-    /// tested value is 256.
+    /// The interval between readings in frames of the microphones' clock,
+    /// from 1 to `window`. The tested value is 256.
     pub hop: usize,
     /// The least peak that counts as an estimate, within `(0, 1)`. The
     /// tested value is 0.2.
@@ -40,7 +50,8 @@ pub struct DirectionConfig {
 
 /// One estimate of the direction of the dominant source, the body of a
 /// [`Message`] stamped with the microphones' stream and the `window` frames
-/// it describes.
+/// it describes, in one epoch of their clock. A function of those frames
+/// alone, so it does not depend on the epoch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reading {
     /// The angle from the array's axis in radians, within `[0, pi]`, or
@@ -55,15 +66,16 @@ pub struct Reading {
 /// Why [`Direction`] refused its configuration or its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectionError {
-    /// The window is not a power of two from 8 to 65 536.
+    /// The window, in frames, is not a power of two from 8 to 65 536.
     WindowOutOfRange { window: usize },
-    /// The hop is not within `1..=window`.
+    /// The hop, in frames, is not within `1..=window`.
     HopOutOfRange { hop: usize },
     /// The least peak is not within `(0, 1)`.
     MinPeakOutOfRange,
     /// The microphones have `got` channels where the array has `expected`.
     MicCount { expected: usize, got: usize },
-    /// A span does not continue, or the microphones do not hold it.
+    /// A span does not continue, or the microphones do not hold it: indices
+    /// of the microphones' clock.
     Span(SpanError),
     /// A sample is NaN or infinite.
     NonFinite,
@@ -314,10 +326,11 @@ impl Direction {
         Ok(())
     }
 
-    /// States a discontinuity: frames were lost after the last frame
-    /// consumed. The partial window is dropped and the next span consumed
-    /// anchors a new grid at whatever index it starts. Writes and emits
-    /// nothing, since a reading needs a whole window.
+    /// States a discontinuity: frames after the last frame consumed that the
+    /// stage will not be given, a loss of known length or a break alike. It
+    /// takes no index. The partial window is dropped and the next span
+    /// consumed anchors a new grid at whatever index it starts. Writes and
+    /// emits nothing, since a reading needs a whole window.
     pub fn lost(&mut self) {
         self.filled = 0;
         self.cursor.lost();

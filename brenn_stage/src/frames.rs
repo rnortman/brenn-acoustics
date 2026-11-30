@@ -12,12 +12,23 @@ use crate::{Span, StreamKey};
 /// Reading is in pieces: [`FrameSource::chunk`] returns a prefix of the span
 /// asked for, so a ring can return up to its wrap. [`chunks`] loops over the
 /// pieces. Nothing is allocated or copied by the trait.
+///
+/// One stream: [`FrameSource::held`] and every span given to
+/// [`FrameSource::chunk`] are indices of frames of the clock of
+/// [`FrameSource::stream`], in one epoch. Every channel of a frame is one
+/// instant of that clock. A source holds a stream key and names no epoch:
+/// glue holds the stream's clock in its [`crate::StreamClocks`] and the
+/// clock's epoch beside it, and [`crate::Address`] is the full form. A source
+/// holds frames of one epoch only.
 pub trait FrameSource<T> {
     /// The stream these frames are of.
     fn stream(&self) -> StreamKey;
-    /// Channels in a frame.
+    /// Channels in a frame. Nothing of clocks.
     fn channels(&self) -> usize;
-    /// The frames held now.
+    /// The frames held now. One span, so it covers no loss of known length:
+    /// every index in it is of a frame the source has. It may lie either side
+    /// of a break, which the source does not mark; glue knows where the break
+    /// is and hands no stage a span that crosses it.
     fn held(&self) -> Span;
     /// Frames of `channel` from `span.start()` on, in one piece: at least one
     /// frame and no more than the span, for a span that is not empty.
@@ -33,10 +44,17 @@ pub trait FrameSource<T> {
 /// A stage that writes returns the [`Span`] it wrote: every channel of every
 /// frame in it, and nothing outside it. Advancing a ring's head over that
 /// span is its owner's.
+///
+/// A sink names no stream. Its indices are the indices of the stage's output
+/// stream: the input's clock and epoch (convention 2), or the target clock's
+/// for a stage that crosses clocks. A sink is not told of a break and does
+/// nothing at one. What a stage writes when told of a discontinuity goes to
+/// the sink at the indices of the frames before it.
 pub trait FrameSink<T> {
-    /// Channels in a frame.
+    /// Channels in a frame. Nothing of clocks.
     fn channels(&self) -> usize;
-    /// The frames that can be written now.
+    /// The frames that can be written now, in the output stream's indices.
+    /// It is where frames may be written and not a claim about frames.
     fn room(&self) -> Span;
     /// Room for frames of `channel` from `span.start()` on, in one piece: at
     /// least one frame and no more than the span, for a span that is not
@@ -50,6 +68,9 @@ pub trait FrameSink<T> {
 
 /// The pieces of `span` of `channel` in `source`, in order; together they are
 /// the span's frames.
+///
+/// Index arithmetic within one source, in its stream's indices; it compares
+/// nothing across streams and does nothing at a break.
 ///
 /// # Panics
 ///
@@ -97,6 +118,10 @@ impl<'s, T: 's, S: FrameSource<T> + ?Sized> Iterator for Chunks<'s, T, S> {
 /// Copy `frames` into `channel` of `sink`, at `start` on, across the sink's
 /// pieces.
 ///
+/// `start` is a frame index of the sink's stream, in one epoch. Index
+/// arithmetic within one sink; it compares nothing across streams and does
+/// nothing at a break.
+///
 /// # Panics
 ///
 /// As [`FrameSink::chunk_mut`] for the span `frames` covers; when that span
@@ -123,6 +148,9 @@ pub fn write<T: Copy, S: FrameSink<T> + ?Sized>(
 /// Write `value(i)` to frame `span.start() + i` of `channel` of `sink`, for
 /// every frame of `span` in order, across the sink's pieces: for a stage that
 /// computes its output frame by frame.
+///
+/// Index arithmetic within one sink, in its stream's indices; it compares
+/// nothing across streams and does nothing at a break.
 ///
 /// # Panics
 ///

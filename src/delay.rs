@@ -10,6 +10,10 @@
 //! loudspeaker's reference in a microphone, in whole frames: the signals are
 //! windowed, only the bins the reference occupies carry weight, and an
 //! estimate the signals cannot support is refused.
+//!
+//! **Clocks.** Both are stateless. The two slices of a call are one clock,
+//! one epoch, index for index, with no break inside either; every delay and
+//! length is in frames of that clock, and neither reads a rate.
 
 use std::f32::consts::PI;
 use std::fmt;
@@ -25,7 +29,8 @@ const REFINE_POINTS: usize = 9;
 /// The delay between two channels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Delay {
-    /// Frames by which `b` lags `a`, fractional. Negative when `b` leads.
+    /// Frames of the two channels' clock by which `b` lags `a`, fractional.
+    /// Negative when `b` leads.
     pub frames: f32,
     /// The weighted correlation at the peak: 1.0 for two identical signals.
     pub peak: f32,
@@ -34,9 +39,9 @@ pub struct Delay {
 /// Why [`gcc_phat`] refused its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelayError {
-    /// The two channels have different lengths.
+    /// The two channels have different lengths, in frames.
     LengthMismatch { a: usize, b: usize },
-    /// The channels are not longer than the largest lag searched.
+    /// The channels are not longer than the largest lag searched, in frames.
     MaxLagTooLarge { len: usize, max_lag: usize },
     /// A sample is NaN or infinite.
     NonFinite,
@@ -64,6 +69,9 @@ impl std::error::Error for DelayError {}
 
 /// Estimates the delay of `b` relative to `a`, searched within
 /// `-max_lag..=max_lag` frames.
+///
+/// `a` and `b` are one clock, one epoch, index for index, with no break
+/// inside either; the delay is in frames of that clock.
 ///
 /// Both channels must have the same length, longer than `max_lag`, and every
 /// sample must be finite. The result is the lag of the largest weighted
@@ -174,9 +182,11 @@ const MIN_PROMINENCE: f32 = 16.0;
 /// Where the echo of a reference sits in a microphone signal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReferenceDelay {
-    /// Whole frames by which the echo in `mic` lags `reference`. Negative
-    /// when it leads, which a live device cannot produce and a reference
-    /// placed on a recording afterwards can.
+    /// Whole frames of the two channels' clock by which the echo in `mic`
+    /// lags `reference`. Negative when the echo leads the reference, which
+    /// happens when the reference stream is later than the sound, as for one
+    /// placed on a recording afterwards or one brought over from another
+    /// clock.
     pub frames: isize,
     /// The correlation's magnitude at that lag over the correlation's floor.
     pub prominence: f32,
@@ -185,10 +195,10 @@ pub struct ReferenceDelay {
 /// Why [`reference_delay`] refused its input.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AlignError {
-    /// The two channels have different lengths.
+    /// The two channels have different lengths, in frames.
     LengthMismatch { reference: usize, mic: usize },
     /// The channels are empty, or shorter than four times the largest delay
-    /// searched.
+    /// searched, in frames.
     MaxDelayTooLarge { len: usize, max_delay: usize },
     /// A sample is NaN or infinite.
     NonFinite,
@@ -251,7 +261,9 @@ impl std::error::Error for AlignError {}
 ///
 /// The result is the strongest arrival, which in a room is the direct path
 /// and on a device's own loudspeaker dominates. The delay must hold still
-/// over the span given. A span in which the reference is silent part of the
+/// over the span given: between two clocks that drift it does not, which is
+/// one more reason the two channels must be one clock, one epoch, index for
+/// index. A span in which the reference is silent part of the
 /// time is accepted when the rest of it fills the band. With a near-end
 /// talker in the span the estimate holds but the prominence falls.
 /// Each channel is scaled by its own largest magnitude, so any finite

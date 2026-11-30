@@ -1,7 +1,9 @@
 use crate::{
-    Cursor, FrameSink, FrameSource, Message, MessageSink, Pieces, Planar, PlanarError, PlanarMut,
-    Span, SpanError, StreamKey, check_held, check_room, chunks, write, write_with,
+    ClockError, ClockId, ClockSpec, Cursor, FrameSink, FrameSource, Message, MessageSink, Pieces,
+    Planar, PlanarError, PlanarMut, Span, SpanError, StreamClocks, StreamKey, check_held,
+    check_room, chunks, write, write_with,
 };
+use core::num::NonZeroU32;
 
 fn span(start: u64, end: u64) -> Span {
     Span::new(start, end).expect("a span in order")
@@ -524,4 +526,157 @@ fn a_closure_is_a_message_sink() {
     let mut count = 0;
     say(&mut |_| count += 1, 5);
     assert_eq!(count, 5);
+}
+
+fn clock(id: u32, hz: u32) -> ClockSpec {
+    ClockSpec {
+        id: ClockId(id),
+        nominal_hz: NonZeroU32::new(hz).expect("a rate above zero"),
+    }
+}
+
+/// Mics and reference on clock 1 at 16 kHz, a remote stream on clock 2.
+fn wired() -> StreamClocks<4> {
+    let mut table = StreamClocks::new();
+    table.register(StreamKey(10), clock(1, 16_000)).unwrap();
+    table.register(StreamKey(11), clock(1, 16_000)).unwrap();
+    table.register(StreamKey(20), clock(2, 16_000)).unwrap();
+    table
+}
+
+#[test]
+fn streams_on_one_clock_share_it() {
+    let table = wired();
+    assert_eq!(
+        table.shared(&[StreamKey(10), StreamKey(11)]),
+        Ok(clock(1, 16_000))
+    );
+    assert_eq!(table.shared(&[StreamKey(20)]), Ok(clock(2, 16_000)));
+}
+
+#[test]
+fn streams_on_two_clocks_are_refused_naming_both() {
+    let table = wired();
+    assert_eq!(
+        table.shared(&[StreamKey(10), StreamKey(11), StreamKey(20)]),
+        Err(ClockError::ClocksDiffer {
+            stream: StreamKey(10),
+            clock: ClockId(1),
+            other: StreamKey(20),
+            other_clock: ClockId(2),
+        })
+    );
+}
+
+#[test]
+fn an_unknown_stream_is_refused() {
+    let table = wired();
+    assert_eq!(
+        table.shared(&[StreamKey(10), StreamKey(20), StreamKey(30)]),
+        Err(ClockError::UnknownStream {
+            stream: StreamKey(30)
+        })
+    );
+    assert_eq!(
+        StreamClocks::<2>::new().shared(&[StreamKey(10)]),
+        Err(ClockError::UnknownStream {
+            stream: StreamKey(10)
+        })
+    );
+}
+
+#[test]
+fn no_streams_share_no_clock() {
+    assert_eq!(wired().shared(&[]), Err(ClockError::NoStreams));
+}
+
+#[test]
+fn a_stream_is_registered_once() {
+    let mut table = wired();
+    let before = table.clone();
+    for on in [clock(1, 16_000), clock(3, 48_000)] {
+        assert_eq!(
+            table.register(StreamKey(11), on),
+            Err(ClockError::StreamRegistered {
+                stream: StreamKey(11)
+            })
+        );
+    }
+    assert_eq!(table, before);
+}
+
+#[test]
+fn a_clock_has_one_nominal_rate_in_a_table() {
+    let mut table = wired();
+    let before = table.clone();
+    let rate = |hz| NonZeroU32::new(hz).unwrap();
+    assert_eq!(
+        table.register(StreamKey(12), clock(1, 48_000)),
+        Err(ClockError::NominalRateDiffers {
+            clock: ClockId(1),
+            registered: rate(16_000),
+            got: rate(48_000),
+        })
+    );
+    assert_eq!(table, before);
+    table.register(StreamKey(12), clock(1, 16_000)).unwrap();
+    assert_eq!(
+        table.shared(&[StreamKey(10), StreamKey(12)]),
+        Ok(clock(1, 16_000))
+    );
+}
+
+#[test]
+fn a_full_table_is_refused() {
+    let mut table = wired();
+    table.register(StreamKey(21), clock(2, 16_000)).unwrap();
+    let before = table.clone();
+    assert_eq!(
+        table.register(StreamKey(22), clock(2, 16_000)),
+        Err(ClockError::Full { capacity: 4 })
+    );
+    assert_eq!(table, before);
+    let mut none = StreamClocks::<0>::default();
+    assert_eq!(
+        none.register(StreamKey(0), clock(0, 1)),
+        Err(ClockError::Full { capacity: 0 })
+    );
+}
+
+#[test]
+fn clock_errors_say_what_was_refused() {
+    let rate = |hz| NonZeroU32::new(hz).unwrap();
+    let texts = [
+        ClockError::Full { capacity: 4 },
+        ClockError::StreamRegistered {
+            stream: StreamKey(11),
+        },
+        ClockError::NominalRateDiffers {
+            clock: ClockId(1),
+            registered: rate(16_000),
+            got: rate(48_000),
+        },
+        ClockError::NoStreams,
+        ClockError::UnknownStream {
+            stream: StreamKey(30),
+        },
+        ClockError::ClocksDiffer {
+            stream: StreamKey(10),
+            clock: ClockId(1),
+            other: StreamKey(20),
+            other_clock: ClockId(2),
+        },
+    ]
+    .map(|e| e.to_string());
+    assert_eq!(
+        texts,
+        [
+            "the table holds 4 streams and has no room",
+            "stream 11 is registered already",
+            "clock 1 is registered at 16000 Hz and was offered at 48000 Hz",
+            "no stream was named",
+            "stream 30 is not registered",
+            "stream 10 is on clock 1 and stream 20 on clock 2",
+        ]
+    );
 }

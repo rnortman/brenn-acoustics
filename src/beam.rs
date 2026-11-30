@@ -8,6 +8,17 @@
 //! is on. [`SelectedBeam`] puts out one beam of a fixed set and moves to
 //! another, with a fade, when it is told. Angles and channels follow the
 //! conventions of [`crate::array`].
+//!
+//! **Clocks.** [`FixedBeams`] and [`SelectedBeam`] take one input stream, so
+//! one clock: every microphone channel is a channel of it, and the array's
+//! spacing is in frames of that clock at its nominal rate. Their output is on
+//! that clock and epoch, frame `n` being the array centre's frame `n`. They
+//! read no rate: `lag`, `fade` and every "cycles per frame" are of that
+//! clock, and the hertz figures are at a nominal 16 kHz. Their `lost` is for
+//! any frames they will not be given, a loss of known length or a break
+//! alike, and takes no index. [`Selector`] takes no frames, only readings
+//! stamped with a stream and a span, and assumes every reading between two of
+//! its `lost` calls is of one stream in one epoch.
 
 use crate::array::LineArray;
 use crate::doa::Reading;
@@ -41,18 +52,21 @@ pub enum BeamError {
     /// The output has `got` channels where the stage writes `expected`.
     OutputCount { expected: usize, got: usize },
     /// A span does not continue, the microphones do not hold it, or the
-    /// output has no room for the frames to be written.
+    /// output has no room for the frames to be written: indices of the
+    /// microphones' clock.
     Span(SpanError),
     /// A microphone sample is NaN or infinite.
     NonFinite,
     /// A selector's `hold` is 0.
     HoldOutOfRange,
-    /// A selected beam's `fade` is 0.
+    /// A selected beam's `fade`, in frames of the microphones' clock, is 0.
     FadeOutOfRange { fade: usize },
-    /// A selected beam was told to move while a fade is running.
+    /// A selected beam was told to move while a fade is running: fewer than
+    /// `fade` frames of the microphones' clock written since the last move.
     FadeRunning,
     /// A reading's span ends at `got_end`, not after `last_end`, where the
-    /// last reading counted ended.
+    /// last reading counted ended: indices of the readings' stream, taken to
+    /// be one stream in one epoch.
     ReadingOutOfOrder { last_end: u64, got_end: u64 },
     /// A reading's angle is not finite or not within `[0, pi]`.
     ReadingAngleOutOfRange,
@@ -155,7 +169,8 @@ impl From<SpanError> for BeamError {
 /// below `0.25 / (M * spacing * |cos theta - cos phi|)` cycles per frame.
 /// For four microphones 1.54 frames apart that is
 /// `0.04 / |cos theta - cos phi|`: the broadside beam is near
-/// omnidirectional below about 0.04 cycles per frame (650 Hz at 16 kHz),
+/// omnidirectional below about 0.04 cycles per frame (650 Hz at a nominal
+/// 16 kHz),
 /// and every beam is near omnidirectional to every source below about 0.02
 /// (325 Hz), where a beam on one end of the axis meets a source on the
 /// other. A source on the axis is 6 dB down on the broadside beam at 0.10
@@ -166,6 +181,11 @@ impl From<SpanError> for BeamError {
 /// **Memory**, allocated at construction and never per call:
 /// `beams * M * (2 * lag + 1)` filter values and `M * (2 * lag + 256)`
 /// frames of history. It emits no message.
+///
+/// **Clocks.** One input stream, so one clock: every microphone channel is a
+/// channel of it. The output is on that clock and epoch, frame `n` the array
+/// centre's frame `n`. `lag` is in frames of that clock, and "cycles per
+/// frame" is of that clock; the stage reads no rate.
 #[derive(Clone, Debug)]
 pub struct FixedBeams {
     bank: Bank,
@@ -202,7 +222,8 @@ impl FixedBeams {
     /// Steers beam `beam` to `angle` from the next frame written on, the
     /// frames waiting included. Allocates nothing. Refuses a `beam` not
     /// below [`FixedBeams::beams`] and an angle not finite or outside
-    /// `[0, pi]` (reported at the beam's index), changing nothing.
+    /// `[0, pi]` (reported at the beam's index), changing nothing. It takes
+    /// effect by the order of calls, at no stated index.
     pub fn set_angle(&mut self, beam: usize, angle: f32) -> Result<(), BeamError> {
         let beams = self.bank.beams;
         if beam >= beams {
@@ -248,10 +269,12 @@ impl FixedBeams {
         Ok(written)
     }
 
-    /// States a discontinuity: frames were lost after the last frame
-    /// consumed. The frames waiting, at most `lag`, are written to `out` at
-    /// their own indices with the frames that never came taken as zero, and
-    /// their span is returned, empty when none waited. The history is
+    /// States a discontinuity: frames after the last frame consumed that the
+    /// stage will not be given, a loss of known length or a break alike. It
+    /// takes no index. The frames waiting, at most `lag`, are written to `out`
+    /// at their own indices with the frames that never came taken as zero,
+    /// and belong to the side before the discontinuity; their span is
+    /// returned, empty when none waited. The history is
     /// cleared and the next span consumed anchors the stage at whatever index
     /// it starts. Called twice, or before anything is consumed, it writes
     /// nothing.
@@ -326,6 +349,13 @@ pub struct Selection {
 ///
 /// **Memory**: the list of angles, allocated at construction. A call emits
 /// at most one message, of a `Copy` body.
+///
+/// **Clocks.** It takes no frames. It assumes every reading between two
+/// [`Selector::lost`] calls is of one stream in one epoch: it orders readings
+/// by their spans' ends and copies each reading's stamp, and compares no
+/// stream key. Glue that feeds it readings of another stream, or of a new
+/// epoch, calls [`Selector::lost`] first. Its decision is stamped with the
+/// reading's stream and span. `hold * hop` is frames of that stream's clock.
 #[derive(Clone, Debug)]
 pub struct Selector {
     angles: Vec<f32>,
@@ -440,7 +470,9 @@ impl Selector {
 
     /// States a discontinuity in the readings: the count in progress is
     /// forgotten, and so is the last reading's end, so the next reading may
-    /// end anywhere. The selection is kept.
+    /// end anywhere. The selection is kept. For readings it will not be
+    /// given, a break of their stream's clock, a new epoch, or a change to
+    /// readings of another stream. It takes no index and emits nothing.
     pub fn lost(&mut self) {
         self.asking = None;
         self.last_end = None;
@@ -491,6 +523,11 @@ impl Selector {
 ///
 /// **Cost per frame**: one beam, two during a fade, at
 /// `M * (2 * lag + 1)` multiply-adds each.
+///
+/// **Clocks.** As [`FixedBeams`]: one input stream, one clock, the output on
+/// that clock and epoch. `fade` is in frames of the microphones' clock.
+/// [`SelectedBeam::select`] takes effect by the order of calls, at no stated
+/// index.
 #[derive(Clone, Debug)]
 pub struct SelectedBeam {
     bank: Bank,
@@ -580,9 +617,11 @@ impl SelectedBeam {
     }
 
     /// States a discontinuity as [`FixedBeams::lost`] does, with its
-    /// refusals, the output's count of channels being 1. The waiting frames
-    /// continue a running fade; the fade then ends, since the frames after a
-    /// gap continue nothing.
+    /// refusals, the output's count of channels being 1: for any frames it
+    /// will not be given, a loss of known length or a break alike, taking no
+    /// index. The waiting frames continue a running fade and belong to the
+    /// side before the discontinuity; the fade then ends, since the frames
+    /// after a gap continue nothing, and does not cross the discontinuity.
     pub fn lost(&mut self, out: &mut (impl FrameSink<f32> + ?Sized)) -> Result<Span, BeamError> {
         let written = self.bank.check_lost(out, 1)?;
         let mut mix = Mix {

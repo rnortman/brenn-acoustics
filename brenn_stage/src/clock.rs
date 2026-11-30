@@ -1,0 +1,244 @@
+//! The identities of clocks and epochs, the full address of a span, and the
+//! table by which glue knows which clock each stream is on.
+//!
+//! Every item here is glue's: a stage is handed stream keys and spans and
+//! never an epoch, a clock identity or a rate. Plain data; nothing here
+//! allocates.
+
+use crate::{Span, StreamKey};
+use core::fmt;
+use core::num::NonZeroU32;
+
+/// Which clock. Opaque to a stage.
+///
+/// Assigned by whoever configures the system: the same clock has the same
+/// identity after a reboot of the device or host it is on and after a
+/// restart of the process that reads it, and no two clocks among devices that
+/// exchange streams share one. Two clocks on one oscillator that start at
+/// different moments are two clocks, with two identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClockId(pub u32);
+
+/// Which epoch: one start of whatever began a clock's count, identified by 64
+/// random bits minted where the counting starts.
+///
+/// It needs no storage, no host and no wall clock to mint. It is not ordered
+/// in time: its `Ord` is for use as a key and says nothing of which epoch came
+/// first. Whoever first sees an identity records its own wall time beside it,
+/// which also tells two epochs apart in the unlikely case their bits collide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EpochId(pub u64);
+
+/// A clock's description: its identity and its nominal rate.
+///
+/// `nominal_hz` is counts per second: 16 000 for a 16 kHz sample clock,
+/// 1 000 000 for a clock that counts microseconds. It is what the clock was
+/// asked to run at, not a measurement against any other clock; zero cannot be
+/// built. Nothing here relates one clock to another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockSpec {
+    /// Which clock.
+    pub id: ClockId,
+    /// Its nominal rate, in counts per second.
+    pub nominal_hz: NonZeroU32,
+}
+
+/// The full address of a span of frames: which stream, which epoch of that
+/// stream's clock, and which indices in that epoch.
+///
+/// Glue builds one from a stream's key, the identity of the epoch the
+/// stream's clock is in, which glue holds, and a span; a reader of a record
+/// builds one from what the record states. It is the form a span or a message
+/// takes when it leaves the memory its indices mean something in: a record, a
+/// wire. The span is in that one epoch. The type cannot tell whether a break
+/// lies inside the span: that is known to whoever built it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Address {
+    /// The stream; through glue's [`StreamClocks`], its clock.
+    pub stream: StreamKey,
+    /// The epoch of the stream's clock the span's indices count in.
+    pub epoch: EpochId,
+    /// The indices.
+    pub span: Span,
+}
+
+/// Why [`StreamClocks::register`] or [`StreamClocks::shared`] refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockError {
+    /// The table holds as many streams as it can.
+    Full {
+        /// The most streams it holds.
+        capacity: usize,
+    },
+    /// The stream is registered already, on whatever clock.
+    StreamRegistered {
+        /// The stream.
+        stream: StreamKey,
+    },
+    /// The clock is registered already with another nominal rate.
+    NominalRateDiffers {
+        /// The clock.
+        clock: ClockId,
+        /// The rate it is registered with.
+        registered: NonZeroU32,
+        /// The rate it was offered with.
+        got: NonZeroU32,
+    },
+    /// No stream was named.
+    NoStreams,
+    /// A stream named is not registered.
+    UnknownStream {
+        /// The first stream named that is not.
+        stream: StreamKey,
+    },
+    /// The streams named are not all on one clock.
+    ClocksDiffer {
+        /// The first stream named.
+        stream: StreamKey,
+        /// Its clock.
+        clock: ClockId,
+        /// The first stream named that is on another clock.
+        other: StreamKey,
+        /// That stream's clock.
+        other_clock: ClockId,
+    },
+}
+
+impl fmt::Display for ClockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClockError::Full { capacity } => {
+                write!(f, "the table holds {capacity} streams and has no room")
+            }
+            ClockError::StreamRegistered { stream } => {
+                write!(f, "stream {} is registered already", stream.0)
+            }
+            ClockError::NominalRateDiffers {
+                clock,
+                registered,
+                got,
+            } => write!(
+                f,
+                "clock {} is registered at {registered} Hz and was offered at {got} Hz",
+                clock.0
+            ),
+            ClockError::NoStreams => write!(f, "no stream was named"),
+            ClockError::UnknownStream { stream } => {
+                write!(f, "stream {} is not registered", stream.0)
+            }
+            ClockError::ClocksDiffer {
+                stream,
+                clock,
+                other,
+                other_clock,
+            } => write!(
+                f,
+                "stream {} is on clock {} and stream {} on clock {}",
+                stream.0, clock.0, other.0, other_clock.0
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ClockError {}
+
+/// Which clock each stream is on, for at most `N` streams: the table glue
+/// holds, and asks before it hands streams to one call.
+///
+/// An entry never changes and none is removed. Which clock a stream is on is
+/// configuration, the same after a reboot, since a stream's key and a clock's
+/// identity are both stable across one; nothing that happens while a system
+/// runs, a break or a new epoch of any clock included, changes the table.
+/// Within one table a clock has one description.
+///
+/// The table holds no epoch. A clock is in one epoch at a time, so two
+/// streams on one clock are in one epoch unless glue still holds frames of an
+/// earlier one, which a table cannot see: glue holds the identity of the
+/// epoch of each clock whose frames it holds beside the table, and hands one
+/// call only frames of that clock's current epoch. Glue asks
+/// [`StreamClocks::shared`] when it wires a call, not on every span.
+///
+/// It allocates nothing; a table of capacity 0 refuses every registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamClocks<const N: usize> {
+    entries: [Option<(StreamKey, ClockSpec)>; N],
+}
+
+impl<const N: usize> Default for StreamClocks<N> {
+    fn default() -> StreamClocks<N> {
+        StreamClocks::new()
+    }
+}
+
+impl<const N: usize> StreamClocks<N> {
+    /// An empty table.
+    pub const fn new() -> StreamClocks<N> {
+        StreamClocks { entries: [None; N] }
+    }
+
+    /// Records that `stream` is on the clock `on`.
+    ///
+    /// Refuses, changing nothing: a stream already registered, whatever it is
+    /// offered on ([`ClockError::StreamRegistered`]); a clock identity already
+    /// registered with another nominal rate
+    /// ([`ClockError::NominalRateDiffers`]); a full table
+    /// ([`ClockError::Full`]).
+    pub fn register(&mut self, stream: StreamKey, on: ClockSpec) -> Result<(), ClockError> {
+        for (key, spec) in self.entries.iter().flatten() {
+            if *key == stream {
+                return Err(ClockError::StreamRegistered { stream });
+            }
+            if spec.id == on.id && spec.nominal_hz != on.nominal_hz {
+                return Err(ClockError::NominalRateDiffers {
+                    clock: on.id,
+                    registered: spec.nominal_hz,
+                    got: on.nominal_hz,
+                });
+            }
+        }
+        let free = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.is_none())
+            .ok_or(ClockError::Full { capacity: N })?;
+        *free = Some((stream, on));
+        Ok(())
+    }
+
+    /// The one clock every stream of `streams` is on.
+    ///
+    /// Refuses an empty list ([`ClockError::NoStreams`]); a list naming a
+    /// stream not registered ([`ClockError::UnknownStream`], the first such);
+    /// and streams on more than one clock ([`ClockError::ClocksDiffer`],
+    /// naming the first stream and the first on another clock than its). It
+    /// says nothing of epochs: that the streams' frames are of one epoch is
+    /// glue's to hold.
+    pub fn shared(&self, streams: &[StreamKey]) -> Result<ClockSpec, ClockError> {
+        let (&first, rest) = streams.split_first().ok_or(ClockError::NoStreams)?;
+        if let Some(&stream) = streams.iter().find(|&&s| self.clock_of(s).is_none()) {
+            return Err(ClockError::UnknownStream { stream });
+        }
+        let clock = self.clock_of(first).expect("every stream is registered");
+        for &other in rest {
+            let other_clock = self.clock_of(other).expect("every stream is registered");
+            if other_clock.id != clock.id {
+                return Err(ClockError::ClocksDiffer {
+                    stream: first,
+                    clock: clock.id,
+                    other,
+                    other_clock: other_clock.id,
+                });
+            }
+        }
+        Ok(clock)
+    }
+
+    /// The clock `stream` is registered on, if it is.
+    fn clock_of(&self, stream: StreamKey) -> Option<ClockSpec> {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|(key, _)| *key == stream)
+            .map(|&(_, spec)| spec)
+    }
+}

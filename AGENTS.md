@@ -59,6 +59,23 @@ host, and the gate never will.
   format checks. `kalman_echo`,
   `beam` and `doa` are on the protocol; `echo`, `filter` and `delay` are
   still on slice interfaces.
+- Clocks, in the terms of `brenn_stage`'s module documentation (clock,
+  epoch, stream, break). Every public type and every function through which
+  audio frames or time pass states in its documentation its assumptions
+  about clocks and how it handles them: what its indices count, which inputs
+  must share a clock and an epoch, which clock its output is on, that it
+  reads no rate, and what its discontinuity operation is for and does.
+  "Audio frames or time" is frames with an index or without one, a frame
+  index, a span, a stream key, a clock reading, a gap, a length or delay in
+  frames, a rate; an item that takes frames and no index states what it
+  assumes of the frames of one call after another. An item through which
+  none of these passes has no assumption to state. In `brenn_stage`, the
+  protocol crate, every public item states it, in a sentence where it
+  assumes nothing. Glue vocabulary in `brenn_stage` is written for several
+  clocks. An algorithm states its clock assumptions and assumes no more than
+  it needs; an assumption it makes and need not is removed or carries a
+  `TODO(slug)`. No stage takes an epoch, a clock identity or an offset, and
+  none checks a clock.
 - The Cargo manifests exist for Cargo consumers: the root `Cargo.toml` is a
   workspace whose members are the root package and `brenn_stage`, each crate
   with its own manifest. `//tools/cargo_check:cargo_check_test` runs the

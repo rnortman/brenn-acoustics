@@ -16,7 +16,8 @@ const MAX_CUTOFF: f32 = 0.4;
 /// Why a [`HighPass`] refused its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterError {
-    /// The cutoff is not within 0.001..=0.4 cycles per frame.
+    /// The cutoff is not within 0.001..=0.4 cycles per frame of the signal's
+    /// clock.
     CutoffOutOfRange,
     /// A sample is NaN or infinite.
     NonFinite,
@@ -79,14 +80,24 @@ impl Section {
 /// caller's units and is meant for samples of full scale about 1; a sample
 /// near `f32::MAX` can overflow inside it, and the output is then not
 /// finite.
+///
+/// **Clocks.** `cutoff` is in cycles per frame of the signal's clock; the
+/// filter reads no rate. It continues from the previous call, so it takes
+/// each block to follow the last on one clock in one epoch with no frame
+/// missing between, and it cannot be told of a break: a break means a new
+/// filter. It makes that assumption and need not: a stage on the protocol is
+/// told of a discontinuity.
+// TODO(stages-not-on-protocol-echo-filter-delay): no discontinuity
+// operation; the filter assumes an unbroken clock in one epoch.
 #[derive(Clone, Debug)]
 pub struct HighPass {
     sections: [Section; 2],
 }
 
 impl HighPass {
-    /// A filter at `cutoff` cycles per frame, within `0.001..=0.4`: 200 Hz at
-    /// 16 kHz is `0.0125`. Every state variable starts at zero.
+    /// A filter at `cutoff` cycles per frame of the signal's clock, within
+    /// `0.001..=0.4`: 200 Hz at a nominal 16 kHz is `0.0125`. Every state
+    /// variable starts at zero.
     pub fn new(cutoff: f32) -> Result<HighPass, FilterError> {
         if !(MIN_CUTOFF..=MAX_CUTOFF).contains(&cutoff) {
             return Err(FilterError::CutoffOutOfRange);

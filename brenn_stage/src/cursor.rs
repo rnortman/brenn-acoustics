@@ -6,9 +6,16 @@ use core::fmt;
 
 /// Why a span was refused: it does not continue, it is not held, or there is
 /// no room to write what it completes.
+///
+/// Every index and span in it is of frames of the clock of the stream the
+/// refused call was about, in one epoch; it names no stream and no epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpanError {
-    /// A span does not start where the last one consumed ended.
+    /// A span does not start where the last one consumed ended. It is what a
+    /// stage answers to a span after a loss of known length its caller has
+    /// not stated. A break is not seen here: the index does not advance
+    /// across one, so the first span after it starts where the last ended
+    /// and passes. Telling a stage of a break is its caller's alone.
     NotContinuous { expected: u64, got: u64 },
     /// A source does not hold the span asked for.
     NotHeld { asked: Span, held: Span },
@@ -38,6 +45,13 @@ impl std::error::Error for SpanError {}
 ///
 /// A new cursor is unanchored, with [`Cursor::end`] at 0. Unanchored, any
 /// span is accepted; anchored, only one that starts at [`Cursor::end`].
+///
+/// A place in one stream: its indices count frames of that stream's clock in
+/// one epoch. It assumes every span it is given is of that one stream in one
+/// epoch; it holds no stream key and compares none. Its owner calls
+/// [`Cursor::lost`] for any frames it will not be given, a loss of known
+/// length, a break or a new epoch of the same stream alike: the end is kept,
+/// and the next span may start anywhere, earlier indices included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cursor {
     end: u64,
@@ -79,7 +93,9 @@ impl Cursor {
     }
 
     /// States a discontinuity: un-anchors the cursor and keeps its end, the
-    /// frame after the last one consumed.
+    /// frame after the last one consumed. For any frames the cursor's owner
+    /// will not be given: a loss of known length, a break or a new epoch. It
+    /// takes no index.
     pub fn lost(&mut self) {
         self.anchored = false;
     }
@@ -97,6 +113,11 @@ impl Cursor {
 }
 
 /// Refuses `span` with [`SpanError::NotHeld`] when `source` does not hold it.
+///
+/// It compares `span` with what one source holds, in that stream's indices.
+/// It does not compare two streams and cannot see whether two sources share
+/// a clock. It sees indices only: a span that crosses a break passes it, and
+/// keeping such a span from a stage is glue's.
 pub fn check_held<T, S: FrameSource<T> + ?Sized>(source: &S, span: Span) -> Result<(), SpanError> {
     let held = source.held();
     if !held.contains(&span) {
@@ -107,6 +128,12 @@ pub fn check_held<T, S: FrameSource<T> + ?Sized>(source: &S, span: Span) -> Resu
 
 /// Refuses `span` with [`SpanError::NoRoom`] when `sink` has no room for it.
 /// An empty span is accepted whatever the room.
+///
+/// It compares `span` with the room of one sink, in the indices of the
+/// stage's output stream. It does not compare two streams and cannot see
+/// whether a sink and a source share a clock. It sees indices only: a span
+/// that crosses a break passes it, and keeping such a span from a stage is
+/// glue's.
 pub fn check_room<T, S: FrameSink<T> + ?Sized>(sink: &S, span: Span) -> Result<(), SpanError> {
     let room = sink.room();
     if !span.is_empty() && !room.contains(&span) {

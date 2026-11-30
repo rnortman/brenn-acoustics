@@ -70,6 +70,16 @@ span; a beam over a past span is a fresh beam, steered to its angle, run over
 that span of retained microphones. The echo canceller, the high-pass and the
 delay estimates still take and return plain slices.
 
+`brenn_stage` defines what time is in a pipeline: a clock, an epoch (one
+start of a clock's count), a stream on a clock, and a break, where counts
+went missing in unknown number; a frame's full address is its stream, its
+clock's epoch and its index. It carries the identities of clocks and epochs,
+a clock's nominal rate, the full address of a span, and the table in which
+glue holds which clock each stream is on and asks whether streams it is
+about to hand to one call share one. Every stage states what it assumes of
+clocks; each assumes its inputs share one. No stage that crosses clocks
+exists yet.
+
 ## Building
 
 Bazel is the build. On linux x86_64 a fresh clone needs bazelisk (as

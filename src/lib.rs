@@ -4,6 +4,15 @@
 //! Every function here takes samples and returns results: nothing reads or
 //! writes a file, a device or the network. Samples are plain scalar `f32`.
 //!
+//! **Clocks.** A frame is one count of a stream's sample clock, in the sense
+//! of `brenn_stage`'s documentation. Every length, delay and lag in the crate
+//! is in frames of the clock of the stream it is applied to. The crate reads
+//! no rate: each figure in hertz or seconds in its documentation is at a
+//! nominal 16 kHz. The stages on the protocol state their clock assumptions
+//! in their own documentation. The slice modules, [`echo`], [`filter`] and
+//! [`delay`], take signals with no key and no index: two slices handed to one
+//! call are taken as one clock, one epoch, index for index.
+//!
 //! - [`delay`]: the delay between two channels, to a fraction of a frame
 //!   ([`delay::gcc_phat`]), and where the echo of a reference sits in a
 //!   microphone, in whole frames ([`delay::reference_delay`]).

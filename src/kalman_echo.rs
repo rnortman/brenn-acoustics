@@ -11,6 +11,24 @@
 //! [`KalmanCanceller::new`], owns it and passes it to every call, and a
 //! clone is a snapshot that continues exactly as the original would.
 //!
+//! # Clocks
+//!
+//! The reference and the microphones are on one clock, in one epoch:
+//! [`KalmanCanceller::process`] reads reference frame `n` against microphone
+//! frame `n`. Only the microphones' stream key is read; the reference's is
+//! neither read nor compared, and the canceller does not check that the two
+//! share a clock: that is its caller's to hold. A reference on another clock
+//! is brought onto the microphones' clock by a stage that crosses clocks,
+//! which writes it as a new stream there, and not by an argument of the
+//! canceller. The reference is any one-channel stream on that clock.
+//!
+//! The output is on the microphones' clock and epoch, at their indices, and
+//! every message is stamped with the microphones' stream. The canceller reads
+//! no rate: [`BLOCK`], `partitions * BLOCK` and the lag are frames, and "tens
+//! of seconds" and the tested setting below are at a nominal 16 kHz. A filter
+//! read in one epoch is a valid prior in another: it is a function of the
+//! room and of the two streams being on one clock, not of an index.
+//!
 //! # The recurrences
 //!
 //! The filter works on blocks of [`BLOCK`] frames with transforms of
@@ -105,7 +123,9 @@
 //! history, and the depth of those blocks is real.
 //!
 //! **Lost samples.** [`KalmanCanceller::lost`] states a discontinuity: frames
-//! were lost after the last frame consumed, a loss of unknown length. Frames
+//! the canceller will not be given after the last frame consumed, a loss of
+//! any length, known or not (a break), of either input, since one span serves
+//! both, or the start of a new epoch. Frames
 //! waiting in a partial block are cancelled at once with the weights as they
 //! stand, the rest of the block's reference taken as zero, with no
 //! adaptation and no observation, and written at their own indices. The
@@ -162,7 +182,8 @@ use brenn_stage::{
 };
 use std::fmt;
 
-/// The block the filter works on, in frames.
+/// The block the filter works on, in frames of the clock the reference and
+/// the microphones share.
 pub const BLOCK: usize = 256;
 
 /// The transform's length.
@@ -182,16 +203,17 @@ const MAX_MICS: usize = 64;
 const MAX_PARTITIONS: usize = 64;
 
 /// How a [`KalmanCanceller`] is built. There is no default; the setting the
-/// crate's tests hold it at, for 16 kHz and samples of full scale 1, is
-/// `partitions` 16 and `drift` 0.99999.
+/// crate's tests hold it at, for a nominal 16 kHz and samples of full scale
+/// 1, is `partitions` 16 and `drift` 0.99999.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KalmanConfig {
     /// Microphones cancelled against the one reference, 1..=64.
     pub mics: usize,
     /// Partitions of BLOCK taps each, 1..=64: the filter covers path delays
-    /// of 0 to partitions * BLOCK frames.
+    /// of 0 to partitions * BLOCK frames of the shared clock.
     pub partitions: usize,
-    /// A, the per-block factor of the path's random walk, within (0, 1).
+    /// A, the per-block factor of the path's random walk, within (0, 1): per
+    /// block of [`BLOCK`] frames.
     pub drift: f32,
 }
 
@@ -212,13 +234,14 @@ pub enum KalmanError {
     /// The reference has other than one channel.
     ReferenceChannels { got: usize },
     /// A span does not continue, a source does not hold it, or the output has
-    /// no room for the frames to be written.
+    /// no room for the frames to be written: indices of the shared clock.
     Span(SpanError),
     /// A sample or a tap is NaN or infinite.
     NonFinite,
     /// A microphone index is not below `mics`.
     MicOutOfRange { mic: usize, mics: usize },
-    /// A filter's length is not `partitions * BLOCK`.
+    /// A filter's length is not `partitions * BLOCK`, a count of taps of one
+    /// frame each.
     FilterLength { expected: usize, got: usize },
     /// A variance is not above zero, finite and normal.
     VarianceOutOfRange,
@@ -270,7 +293,8 @@ impl From<SpanError> for KalmanError {
 }
 
 /// What one block did on one microphone, the body of a [`Message`] stamped
-/// with the microphones' stream and the block's span.
+/// with the microphones' stream and the block's span: frames of the
+/// microphones' clock in one epoch, naming no epoch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Observation {
     /// The microphone, below `mics`.
@@ -285,7 +309,8 @@ pub struct Observation {
 
 /// A streaming echo canceller for several microphones against one
 /// reference. The [module documentation](self) gives the recurrences and
-/// the behaviour.
+/// the behaviour, and its **Clocks** section what it assumes of the clock
+/// the reference and the microphones share.
 #[derive(Clone, Debug)]
 pub struct KalmanCanceller {
     config: KalmanConfig,
@@ -374,7 +399,8 @@ impl KalmanCanceller {
     }
 
     /// The stage's lag, `BLOCK - 1`, and its context, `partitions * BLOCK`,
-    /// as the [module documentation](self) states them.
+    /// as the [module documentation](self) states them: frames of the
+    /// microphones' clock.
     pub fn timing(&self) -> Timing {
         Timing {
             lag: BLOCK as u64 - 1,
@@ -389,6 +415,13 @@ impl KalmanCanceller {
     /// completed it emits one message per microphone, in microphone order,
     /// stamped with `mics.stream()` and the block's span; a call over `n`
     /// frames emits at most `mics * (n / BLOCK + 1)`.
+    ///
+    /// `reference` and `mics` are on one clock, in one epoch: reference frame
+    /// `n` is read against microphone frame `n`. `reference.stream()` is not
+    /// read, and nothing checks that the two share a clock. The output is on
+    /// the microphones' clock and epoch. `span` holds no break and no lost
+    /// frame of either input; frames missing from either are stated with
+    /// [`KalmanCanceller::lost`].
     ///
     /// Returns the span written: from the start of the first block the call
     /// completes to the end of the last, empty when none completes. A span of
@@ -486,14 +519,19 @@ impl KalmanCanceller {
         Ok(written)
     }
 
-    /// States a discontinuity: frames were lost after the last frame
-    /// consumed. Frames waiting in a partial block are cancelled at once with
-    /// the weights as they stand and written to `out` at their own indices;
-    /// the returned span is theirs, empty when none waited. The reference
-    /// history is cleared; the weights, `Q` and `Psi` are kept; the next span
-    /// consumed anchors a new block grid at whatever index it starts. Emits
-    /// no message. Called twice, or before anything is consumed, it writes
-    /// nothing and changes nothing further.
+    /// States a discontinuity: frames after the last frame consumed that the
+    /// canceller will not be given, a loss of known length or a break alike,
+    /// of either input, since one span serves both; so there is one
+    /// operation. It takes no index. Frames waiting in a partial block are
+    /// cancelled at once with the weights as they stand and written to `out`
+    /// at their own indices: they belong to the side before the
+    /// discontinuity. The returned span is theirs, empty when none waited.
+    /// The reference history is cleared, because the frames between are
+    /// missing; the weights, `Q` and `Psi` are kept, since an offset between
+    /// the reference and the echo is as before on their shared clock; the
+    /// next span consumed anchors a new block grid at whatever index it
+    /// starts. Emits no message. Called twice, or before anything is
+    /// consumed, it writes nothing and changes nothing further.
     ///
     /// Refuses an output of other than `mics` channels, and an output
     /// without room for the waiting frames, before anything changes.
@@ -530,7 +568,8 @@ impl KalmanCanceller {
     }
 
     /// Writes microphone `mic`'s filter to `taps`, `partitions * BLOCK` of
-    /// them, tap `t` standing for a delay of `t` frames: per partition, the
+    /// them, tap `t` standing for a delay of `t` frames of the clock the
+    /// reference and the microphones share: per partition, the
     /// first `BLOCK` frames of the inverse transform of its weights. Refuses
     /// a `mic` not below `mics` and `taps` of another length. Changes nothing
     /// a later block reads.
@@ -564,6 +603,10 @@ impl KalmanCanceller {
     /// completes. Refuses a count of slices that is not `mics`, a slice of
     /// another length, a tap that is not finite and a `variance` that is
     /// not above zero, finite and normal, before anything changes.
+    ///
+    /// Tap `t` is a delay of `t` frames of the shared clock. A filter read in
+    /// one epoch is a valid prior in another: it depends on the room and on
+    /// the two streams being on one clock, not on an index.
     pub fn set_filter(&mut self, taps: &[&[f32]], variance: f32) -> Result<(), KalmanError> {
         let (mics, partitions) = (self.config.mics, self.config.partitions);
         if taps.len() != mics {
