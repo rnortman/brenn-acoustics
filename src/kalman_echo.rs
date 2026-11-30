@@ -155,7 +155,11 @@
 //!   filter", IEEE Trans. ASSP 38 (1990).
 
 use crate::fft::{Complex, Fft};
-use brenn_stage::{FrameSink, FrameSource, Message, MessageSink, Span, Timing, chunks, write};
+use crate::stage_io::{all_finite, copy_from};
+use brenn_stage::{
+    Cursor, FrameSink, FrameSource, Message, MessageSink, Span, SpanError, Timing, check_held,
+    check_room, write,
+};
 use std::fmt;
 
 /// The block the filter works on, in frames.
@@ -207,12 +211,9 @@ pub enum KalmanError {
     OutputCount { expected: usize, got: usize },
     /// The reference has other than one channel.
     ReferenceChannels { got: usize },
-    /// A span does not start where the last one consumed ended.
-    NotContinuous { expected: u64, got: u64 },
-    /// A source does not hold the span asked for.
-    NotHeld { asked: Span, held: Span },
-    /// The output has no room for the frames to be written.
-    NoRoom { asked: Span, room: Span },
+    /// A span does not continue, a source does not hold it, or the output has
+    /// no room for the frames to be written.
+    Span(SpanError),
     /// A sample or a tap is NaN or infinite.
     NonFinite,
     /// A microphone index is not below `mics`.
@@ -245,25 +246,7 @@ impl fmt::Display for KalmanError {
             KalmanError::ReferenceChannels { got } => {
                 write!(f, "a reference of {got} channels where there is one")
             }
-            KalmanError::NotContinuous { expected, got } => {
-                write!(f, "a span from frame {got} where frame {expected} is next")
-            }
-            KalmanError::NotHeld { asked, held } => write!(
-                f,
-                "frames {} to {} asked for where {} to {} are held",
-                asked.start(),
-                asked.end(),
-                held.start(),
-                held.end()
-            ),
-            KalmanError::NoRoom { asked, room } => write!(
-                f,
-                "frames {} to {} to write where there is room for {} to {}",
-                asked.start(),
-                asked.end(),
-                room.start(),
-                room.end()
-            ),
+            KalmanError::Span(error) => error.fmt(f),
             KalmanError::NonFinite => write!(f, "a sample or a tap is not finite"),
             KalmanError::MicOutOfRange { mic, mics } => {
                 write!(f, "microphone {mic} is not below {mics}")
@@ -279,6 +262,12 @@ impl fmt::Display for KalmanError {
 }
 
 impl std::error::Error for KalmanError {}
+
+impl From<SpanError> for KalmanError {
+    fn from(error: SpanError) -> KalmanError {
+        KalmanError::Span(error)
+    }
+}
 
 /// What one block did on one microphone, the body of a [`Message`] stamped
 /// with the microphones' stream and the block's span.
@@ -315,11 +304,10 @@ pub struct KalmanCanceller {
     mic_lines: Vec<f32>,
     /// Frames in the current block.
     fill: usize,
-    /// The frame the next span must start at, once anchored.
-    next: u64,
-    /// Whether a span has been consumed since construction or the last
-    /// `lost`: if not, the next span anchors the block grid.
-    anchored: bool,
+    /// Where the last span consumed ended, and whether one has been since
+    /// construction or the last `lost`: if not, the next span anchors the
+    /// block grid.
+    cursor: Cursor,
     /// Blocks completed, held ones included: the constraint's rotation.
     block: u64,
     /// The last `P` reference spectra, a ring of `BINS` each.
@@ -370,8 +358,7 @@ impl KalmanCanceller {
             previous_reference: vec![0.0; BLOCK],
             mic_lines: vec![0.0; mics * BLOCK],
             fill: 0,
-            next: 0,
-            anchored: false,
+            cursor: Cursor::new(),
             block: 0,
             spectra: vec![Complex::ZERO; partitions * BINS],
             newest: 0,
@@ -443,38 +430,25 @@ impl KalmanCanceller {
                 got: reference.channels(),
             });
         }
-        if self.anchored && span.start() != self.next {
-            return Err(KalmanError::NotContinuous {
-                expected: self.next,
-                got: span.start(),
-            });
-        }
-        for held in [reference.held(), mics.held()] {
-            if !held.contains(&span) {
-                return Err(KalmanError::NotHeld { asked: span, held });
-            }
-        }
+        self.cursor.check(span)?;
+        check_held(reference, span)?;
+        check_held(mics, span)?;
         // Unanchored, `fill` is zero and the grid starts at the span.
         let block_start = span.start() - self.fill as u64;
         let completed = (self.fill as u64 + span.len()) / BLOCK as u64;
-        let written = span_of(block_start, completed * BLOCK as u64);
-        if !written.is_empty() && !out.room().contains(&written) {
-            return Err(KalmanError::NoRoom {
-                asked: written,
-                room: out.room(),
-            });
-        }
+        let written = Span::from_len(block_start, completed * BLOCK as u64)
+            .expect("the blocks completed end within the span");
+        check_room(out, written)?;
         if !all_finite(reference, 1, span) || !all_finite(mics, count, span) {
             return Err(KalmanError::NonFinite);
         }
 
-        self.anchored = true;
         let stream = mics.stream();
         let mut at = span.start();
         while at < span.end() {
             let fill = self.fill;
             let take = ((BLOCK - fill) as u64).min(span.end() - at);
-            let piece = span_of(at, take);
+            let piece = Span::from_len(at, take).expect("a piece within the span");
             let range = fill..fill + take as usize;
             copy_from(reference, 0, piece, &mut self.reference_line[range.clone()]);
             for c in 0..count {
@@ -486,7 +460,8 @@ impl KalmanCanceller {
             if self.fill == BLOCK {
                 self.fill = 0;
                 let held = self.complete_block();
-                let block = span_of(at - BLOCK as u64, BLOCK as u64);
+                let block =
+                    Span::new(at - BLOCK as u64, at).expect("a block ends where it completes");
                 for c in 0..count {
                     write(
                         out,
@@ -507,7 +482,7 @@ impl KalmanCanceller {
                 }
             }
         }
-        self.next = span.end();
+        self.cursor.advance(span);
         Ok(written)
     }
 
@@ -531,13 +506,9 @@ impl KalmanCanceller {
             });
         }
         let fill = self.fill;
-        let written = span_of(self.next - fill as u64, fill as u64);
-        if !written.is_empty() && !out.room().contains(&written) {
-            return Err(KalmanError::NoRoom {
-                asked: written,
-                room: out.room(),
-            });
-        }
+        let end = self.cursor.end();
+        let written = Span::new(end - fill as u64, end).expect("the waiting frames end the input");
+        check_room(out, written)?;
         if fill > 0 {
             self.reference_line[fill..].fill(0.0);
             self.push_reference_spectrum();
@@ -551,7 +522,7 @@ impl KalmanCanceller {
             }
         }
         self.fill = 0;
-        self.anchored = false;
+        self.cursor.lost();
         self.reference_line.fill(0.0);
         self.previous_reference.fill(0.0);
         self.spectra.fill(Complex::ZERO);
@@ -812,31 +783,6 @@ impl KalmanCanceller {
     }
 }
 
-/// The `len` frames from `start`, which the caller knows end within `u64`.
-fn span_of(start: u64, len: u64) -> Span {
-    Span::new(start, start + len).expect("a span's end is not before its start")
-}
-
-/// Whether every sample of `span` in channels `0..channels` of `source` is
-/// finite.
-fn all_finite(source: &(impl FrameSource<f32> + ?Sized), channels: usize, span: Span) -> bool {
-    (0..channels).all(|c| chunks(source, c, span).all(|piece| piece.iter().all(|x| x.is_finite())))
-}
-
-/// Copies `span` of `channel` of `source` into `line`, `span.len()` values.
-fn copy_from(
-    source: &(impl FrameSource<f32> + ?Sized),
-    channel: usize,
-    span: Span,
-    line: &mut [f32],
-) {
-    let mut at = 0;
-    for piece in chunks(source, channel, span) {
-        line[at..at + piece.len()].copy_from_slice(piece);
-        at += piece.len();
-    }
-}
-
 /// Fills `scratch`, `M` values, with the full spectrum whose bins
 /// `0..=BLOCK` are `bins`, the rest their conjugates.
 fn hermitian(scratch: &mut [Complex], bins: &[Complex]) {
@@ -858,17 +804,13 @@ fn mirror(scratch: &mut [Complex]) {
 mod tests {
     use super::*;
     use crate::test_signals::{
-        amplified, bits, convolve, gain_db, low_passed, mean_square, noise_below, power_db, sum,
-        test_path, white,
+        FS, REFERENCE_POWER, amplified, bits, convolve, frames, gain_db, low_passed, mean_square,
+        noise_below, out_span, over_noise, power_db, room, sum, test_path, white,
     };
-    use brenn_stage::{Planar, PlanarMut, StreamKey};
+    use brenn_stage::{Pieces, Planar, PlanarMut, StreamKey};
 
-    const FS: usize = 16000;
-    const BULK: usize = 40;
     const PARTITIONS: usize = 16;
     const TAPS: usize = PARTITIONS * BLOCK;
-    /// The power of uniform noise of amplitude 0.1.
-    const REFERENCE_POWER: f64 = 0.01 / 3.0;
 
     fn config(mics: usize) -> KalmanConfig {
         KalmanConfig {
@@ -882,24 +824,10 @@ mod tests {
         KalmanCanceller::new(config(mics)).unwrap()
     }
 
-    // TODO(reuse-kalman-tests-copy-echo-test-helpers): `frames`, `room`,
-    // `out_span` and `over_noise` repeat the echo canceller's test helpers
-    // without its lag.
-    fn frames(seconds: f64) -> usize {
-        (seconds * FS as f64).round() as usize
-    }
-
     /// A scene of `seconds`, with `BLOCK` frames more so that the block
     /// holding the last frame of `seconds` completes.
     fn scene_len(seconds: f64) -> usize {
         frames(seconds) + BLOCK
-    }
-
-    /// The test path behind the bulk delay: 1240 taps.
-    fn room(decay: f64, seed: u64) -> Vec<f32> {
-        let mut path = vec![0.0; BULK];
-        path.extend(test_path(decay, seed));
-        path
     }
 
     /// `path` padded with zeros to the canceller's length.
@@ -944,50 +872,6 @@ mod tests {
         last.output_power.push(body.output_power.to_bits());
     }
 
-    /// A source or sink that hands out pieces of at most `most` frames of the
-    /// one it wraps, breaking at multiples of `most` in the stream's indices,
-    /// as a ring wraps.
-    struct Pieces<S> {
-        inner: S,
-        most: u64,
-    }
-
-    impl<S> Pieces<S> {
-        fn cut(&self, span: Span) -> Span {
-            let to_break = self.most - span.start() % self.most;
-            let end = span.end().min(span.start().saturating_add(to_break));
-            Span::new(span.start(), end).unwrap()
-        }
-    }
-
-    impl<S: FrameSource<f32>> FrameSource<f32> for Pieces<S> {
-        fn stream(&self) -> StreamKey {
-            self.inner.stream()
-        }
-        fn channels(&self) -> usize {
-            self.inner.channels()
-        }
-        fn held(&self) -> Span {
-            self.inner.held()
-        }
-        fn chunk(&self, channel: usize, span: Span) -> &[f32] {
-            self.inner.chunk(channel, self.cut(span))
-        }
-    }
-
-    impl<S: FrameSink<f32>> FrameSink<f32> for Pieces<S> {
-        fn channels(&self) -> usize {
-            self.inner.channels()
-        }
-        fn room(&self) -> Span {
-            self.inner.room()
-        }
-        fn chunk_mut(&mut self, channel: usize, span: Span) -> &mut [f32] {
-            let span = self.cut(span);
-            self.inner.chunk_mut(channel, span)
-        }
-    }
-
     /// Slices of `vectors`.
     fn views(vectors: &[Vec<f32>]) -> Vec<&[f32]> {
         vectors.iter().map(|v| v.as_slice()).collect()
@@ -1016,18 +900,9 @@ mod tests {
         let reference = [reference];
         let mics = views(mics);
         let mut out_views = views_mut(outs);
-        let reference = Pieces {
-            inner: Planar::new(StreamKey(1), 0, &reference).unwrap(),
-            most,
-        };
-        let mics = Pieces {
-            inner: Planar::new(MICS, 0, &mics).unwrap(),
-            most,
-        };
-        let mut out = Pieces {
-            inner: PlanarMut::new(0, &mut out_views).unwrap(),
-            most,
-        };
+        let reference = Pieces::new(Planar::new(StreamKey(1), 0, &reference).unwrap(), most);
+        let mics = Pieces::new(Planar::new(MICS, 0, &mics).unwrap(), most);
+        let mut out = Pieces::new(PlanarMut::new(0, &mut out_views).unwrap(), most);
         let span = Span::new(range.start as u64, range.end as u64).unwrap();
         canceller
             .process(&reference, &mics, span, &mut out, &mut |m| fold(seen, m))
@@ -1050,10 +925,7 @@ mod tests {
     /// sink, in pieces of at most `most` frames. Returns the span written.
     fn lost_in_pieces(canceller: &mut KalmanCanceller, outs: &mut [Vec<f32>], most: u64) -> Span {
         let mut out_views = views_mut(outs);
-        let mut out = Pieces {
-            inner: PlanarMut::new(0, &mut out_views).unwrap(),
-            most,
-        };
+        let mut out = Pieces::new(PlanarMut::new(0, &mut out_views).unwrap(), most);
         canceller.lost(&mut out).unwrap()
     }
 
@@ -1101,16 +973,6 @@ mod tests {
         feed_at(canceller, 0, reference, mics)
     }
 
-    /// The output frames over `[start, end)` seconds.
-    fn out_span(out: &[f32], start: f64, end: f64) -> &[f32] {
-        &out[frames(start)..frames(end)]
-    }
-
-    /// The output's power over the noise's on the same frames, dB.
-    fn over_noise(out: &[f32], noise: &[f32], start: f64, end: f64) -> f64 {
-        power_db(out_span(out, start, end)) - power_db(&noise[frames(start)..frames(end)])
-    }
-
     /// A white reference through `room(200, 2)`, noise 20 dB below the echo,
     /// from seeds `seed` and `seed + 1`. Returns the reference, the
     /// microphone and the noise.
@@ -1133,9 +995,9 @@ mod tests {
     #[test]
     fn white_reference_converges() {
         let (_, out, noise) = converged();
-        let early = over_noise(&out, &noise, 0.0, 1.0);
+        let early = over_noise(&out, &noise, 0.0, 1.0, 0);
         assert!(early >= 15.0, "over [0, 1] {early} dB over the noise");
-        let late = over_noise(&out, &noise, 10.0, 12.0);
+        let late = over_noise(&out, &noise, 10.0, 12.0, 0);
         assert!(late <= 1.5, "over [10, 12] {late} dB over the noise");
     }
 
@@ -1145,9 +1007,9 @@ mod tests {
         let echo = convolve(&reference, &room(200.0, 2));
         let noise = noise_below(&echo, 15.0, 4);
         let (outs, _) = feed(&mut canceller(1), &reference, &[sum(&echo, &noise)]);
-        let early = over_noise(&outs[0], &noise, 0.0, 1.0);
+        let early = over_noise(&outs[0], &noise, 0.0, 1.0, 0);
         assert!(early >= 10.0, "over [0, 1] {early} dB over the noise");
-        let late = over_noise(&outs[0], &noise, 13.0, 16.0);
+        let late = over_noise(&outs[0], &noise, 13.0, 16.0, 0);
         assert!(late <= 1.5, "over [13, 16] {late} dB over the noise");
     }
 
@@ -1168,16 +1030,16 @@ mod tests {
         let out = &outs[0];
 
         let span = |s: &[f32], start: f64, end: f64| s[frames(start)..frames(end)].to_vec();
-        let gain = gain_db(out_span(out, 14.0, 18.0), &span(&near, 14.0, 18.0));
+        let gain = gain_db(out_span(out, 14.0, 18.0, 0), &span(&near, 14.0, 18.0));
         assert!(gain.abs() <= 0.1, "near end's gain {gain} dB");
-        let level = power_db(out_span(out, 14.0, 18.0))
+        let level = power_db(out_span(out, 14.0, 18.0, 0))
             - power_db(&sum(&span(&near, 14.0, 18.0), &span(&noise, 14.0, 18.0)));
         assert!(
             level.abs() <= 0.2,
             "output {level} dB over near end and noise"
         );
         for (start, end) in [(17.0, 18.0), (18.0, 19.0)] {
-            let left = out_span(out, start, end)
+            let left = out_span(out, start, end, 0)
                 .iter()
                 .zip(&near[frames(start)..frames(end)])
                 .map(|(o, n)| o - n)
@@ -1211,9 +1073,9 @@ mod tests {
         let noise = noise_below(&echo, 20.0, 12);
         let mut canceller = canceller(1);
         let (outs, _) = feed(&mut canceller, &reference, &[sum(&echo, &noise)]);
-        let early = over_noise(&outs[0], &noise, 12.0, 13.0);
+        let early = over_noise(&outs[0], &noise, 12.0, 13.0, 0);
         assert!(early >= 10.0, "over [12, 13] {early} dB over the noise");
-        let late = over_noise(&outs[0], &noise, 56.0, 58.0);
+        let late = over_noise(&outs[0], &noise, 56.0, 58.0, 0);
         assert!(late <= 1.5, "over [56, 58] {late} dB over the noise");
         assert!(
             canceller
@@ -1233,7 +1095,7 @@ mod tests {
         let (outs, _) = feed(&mut canceller(1), &reference, std::slice::from_ref(&mic));
         let silent = frames(2.0);
         assert_eq!(bits(&outs[0][..silent]), bits(&mic[..silent]));
-        let late = over_noise(&outs[0], &noise, 12.0, 14.0);
+        let late = over_noise(&outs[0], &noise, 12.0, 14.0, 0);
         assert!(late <= 1.5, "over [12, 14] {late} dB over the noise");
     }
 
@@ -1260,7 +1122,7 @@ mod tests {
         run(&mut canceller, resume..reference.len());
         assert_eq!(seen.len(), reference.len() / BLOCK);
         assert!(seen[silence / BLOCK..resume / BLOCK].iter().all(|s| s.held));
-        let level = over_noise(&outs[0], &noise, 14.0, 15.0);
+        let level = over_noise(&outs[0], &noise, 14.0, 15.0, 0);
         assert!(level <= 1.5, "over [14, 15] {level} dB over the noise");
     }
 
@@ -1296,7 +1158,7 @@ mod tests {
         }
         let (outs, _) = feed(&mut canceller(4), &reference, &mics);
         for (m, (out, noise)) in outs.iter().zip(&noises).enumerate() {
-            let late = over_noise(out, noise, 12.0, 14.0);
+            let late = over_noise(out, noise, 12.0, 14.0, 0);
             assert!(
                 late <= 1.5,
                 "microphone {m}: over [12, 14] {late} dB over the noise"
@@ -1354,10 +1216,10 @@ mod tests {
         }
 
         let (outs, _) = feed(&mut started, &reference, std::slice::from_ref(&mic));
-        let level = over_noise(&outs[0], &noise, 0.0, 0.25);
+        let level = over_noise(&outs[0], &noise, 0.0, 0.25, 0);
         assert!(level <= 1.5, "started: {level} dB over the noise");
         let (fresh, _) = feed(&mut canceller(1), &reference, &[mic]);
-        let level = over_noise(&fresh[0], &noise, 0.0, 0.25);
+        let level = over_noise(&fresh[0], &noise, 0.0, 0.25, 0);
         assert!(level >= 15.0, "fresh: {level} dB over the noise");
     }
 
@@ -1784,7 +1646,7 @@ mod tests {
     /// observations are bit-identical.
     fn assert_runs_alike(canceller: &mut KalmanCanceller, control: &mut KalmanCanceller) {
         let mics = canceller.config.mics;
-        let first = canceller.next as usize;
+        let first = canceller.cursor.end() as usize;
         let reference = white(frames(0.5), REFERENCE_POWER, 50);
         let inputs: Vec<Vec<f32>> = (0..mics)
             .map(|m| {
@@ -1812,7 +1674,7 @@ mod tests {
     fn lost_refuses_writes_the_waiting_frames_and_lets_a_span_start_lower() {
         let mut canceller = running();
         let control = canceller.clone();
-        let next = canceller.next;
+        let next = canceller.cursor.end();
         let waiting = Span::new(next - canceller.fill as u64, next).unwrap();
         let len = next as usize + BLOCK;
         let mut one = vec![vec![7.0f32; len]];
@@ -1827,10 +1689,10 @@ mod tests {
         let room = Span::new(0, next - 1).unwrap();
         assert_eq!(
             canceller.lost(&mut PlanarMut::new(0, &mut views_mut(&mut short)).unwrap()),
-            Err(KalmanError::NoRoom {
+            Err(KalmanError::Span(SpanError::NoRoom {
                 asked: waiting,
                 room
-            })
+            }))
         );
         assert!(one.iter().chain(&short).flatten().all(|x| *x == 7.0));
         assert_runs_alike(&mut canceller.clone(), &mut control.clone());
@@ -1854,7 +1716,7 @@ mod tests {
         let (_, seen) = feed_at(&mut canceller, 10, &reference, &mics);
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].frame, 10 + BLOCK as u64);
-        assert_eq!(canceller.next, 10 + BLOCK as u64);
+        assert_eq!(canceller.cursor.end(), 10 + BLOCK as u64);
     }
 
     /// A two-microphone canceller part way through a white scene, partial
@@ -1937,7 +1799,7 @@ mod tests {
     fn invalid_blocks_are_refused_and_change_nothing() {
         let mut canceller = running();
         let mut control = canceller.clone();
-        let next = canceller.next;
+        let next = canceller.cursor.end();
         let block_start = next - canceller.fill as u64;
         let len = 300;
         let reference = white(len, REFERENCE_POWER, 53);
@@ -1989,31 +1851,31 @@ mod tests {
             },
             Case {
                 start: next + 1,
-                ..base(KalmanError::NotContinuous {
+                ..base(KalmanError::Span(SpanError::NotContinuous {
                     expected: next,
                     got: next + 1,
-                })
+                }))
             },
             Case {
                 reference_first: next + 1,
-                ..base(KalmanError::NotHeld {
+                ..base(KalmanError::Span(SpanError::NotHeld {
                     asked,
                     held: Span::new(next + 1, end + 1).unwrap(),
-                })
+                }))
             },
             Case {
                 mics_first: next - 1,
-                ..base(KalmanError::NotHeld {
+                ..base(KalmanError::Span(SpanError::NotHeld {
                     asked,
                     held: Span::new(next - 1, end - 1).unwrap(),
-                })
+                }))
             },
             Case {
                 out_first: next,
-                ..base(KalmanError::NoRoom {
+                ..base(KalmanError::Span(SpanError::NoRoom {
                     asked: Span::new(block_start, block_start + BLOCK as u64).unwrap(),
                     room: Span::new(next, next + 2 * BLOCK as u64).unwrap(),
-                })
+                }))
             },
         ];
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {

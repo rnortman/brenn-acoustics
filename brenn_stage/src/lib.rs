@@ -13,9 +13,12 @@
 //! - [`Span`]: a half-open run of frame indices; [`StreamKey`]: which stream.
 //! - [`FrameSource`] and [`FrameSink`]: read and write access to a stream's
 //!   frames, in pieces, whatever holds them: a ring, a window of blocks, plain
-//!   slices. [`chunks`] and [`write`] walk the pieces.
+//!   slices. [`chunks`], [`write`] and [`write_with`] walk the pieces.
 //! - [`Planar`] and [`PlanarMut`]: the source and the sink over slices the
-//!   caller already holds.
+//!   caller already holds. [`Pieces`]: a source or sink handed out in short
+//!   pieces, as a ring would.
+//! - [`Cursor`], [`check_held`], [`check_room`] and [`SpanError`]: the
+//!   checks every stage makes of a span before it changes anything.
 //! - [`Message`]: what a stage says, stamped with the stream and span it is
 //!   about, and [`MessageSink`], where a stage says it.
 //! - [`Timing`]: a stage's delay and look-back, in frames.
@@ -57,21 +60,32 @@
 //! changes anything, and refuses with its own error; reading and writing in
 //! pieces then cannot fail part-way.
 //!
+//! A stage keeps its place in its input with a [`Cursor`], checks a span with
+//! [`Cursor::check`], [`check_held`] and [`check_room`], and wraps the
+//! [`SpanError`] they return in one variant of its own error, whose text is
+//! the span error's.
+//!
 //! Glue owns the frames a pipeline retains, holds the stages' states, calls
 //! the stages in a fixed order and routes their messages. It holds no
 //! decision: a decision is a stage's.
 
+// TODO(stage-state-serialisation): convention 3 makes a stage's state a
+// value that can be cloned, but no state can be written to bytes or
+// restored from them.
+
+mod cursor;
 mod frames;
+mod pieces;
 mod planar;
 #[cfg(test)]
 mod tests;
 
-pub use frames::{FrameSink, FrameSource, chunks, write};
+pub use cursor::{Cursor, SpanError, check_held, check_room};
+pub use frames::{FrameSink, FrameSource, chunks, write, write_with};
+pub use pieces::Pieces;
 pub use planar::{Planar, PlanarError, PlanarMut};
 
-// TODO(quality-continuity-checks-hand-rolled-per-stage): each stage keeps its
-// own continuity cursor and its own errors for a span that does not continue
-// or is not held, and formats and builds spans by hand.
+use core::fmt;
 
 /// A half-open run of frame indices, `[start, end)`.
 ///
@@ -87,6 +101,13 @@ impl Span {
     /// The span `[start, end)`; `None` when `end` is before `start`.
     pub fn new(start: u64, end: u64) -> Option<Span> {
         (start <= end).then_some(Span { start, end })
+    }
+
+    /// The `len` frames from `start`; `None` when they would end past
+    /// `u64::MAX`.
+    pub fn from_len(start: u64, len: u64) -> Option<Span> {
+        let end = start.checked_add(len)?;
+        Some(Span { start, end })
     }
 
     /// The first frame in the span, or where an empty span sits.
@@ -114,6 +135,13 @@ impl Span {
     /// to its end, both included.
     pub fn contains(&self, other: &Span) -> bool {
         self.start <= other.start && other.end <= self.end
+    }
+}
+
+impl fmt::Display for Span {
+    /// `[start, end)`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}, {})", self.start, self.end)
     }
 }
 

@@ -43,10 +43,13 @@ fraction of a frame.
 
 For a line of microphones, `brenn_acoustics::array::LineArray` holds the
 geometry and the conventions, `brenn_acoustics::beam::FixedBeams` steers
-delay-and-sum beams to fixed angles, `brenn_acoustics::doa::Direction`
-estimates the direction of the dominant source at a fixed interval, and
-`brenn_acoustics::beam::SelectedBeam` puts out one of the fixed beams, moving
-to the one nearest that direction.
+delay-and-sum beams whose angles can be set at any time,
+`brenn_acoustics::doa::Direction` estimates the direction of the dominant
+source at a fixed interval, `brenn_acoustics::beam::Selector` decides from
+such readings which beam of a fixed set the source is on, and
+`brenn_acoustics::beam::SelectedBeam` puts out one beam of a fixed set and
+moves to another, with a fade, when it is told. The decision is a stage apart
+from the beams, so the output can be moved by readings from anywhere.
 
 Nothing yet follows a delay that changes, and nothing models a loudspeaker's
 distortion.
@@ -55,9 +58,17 @@ A second crate, `brenn_stage`, is the stage protocol: the vocabulary a stage
 of an audio pipeline is written in (a span of frame indices, read and write
 access to a stream's frames in pieces, messages stamped with the stream and
 span they describe, and a stage's delay and look-back) and the conventions a
-stage follows, so that thin glue can call any stage. It has no dependency;
-`brenn_acoustics` depends on it. The Kalman canceller is on it; the other
-algorithms above still take and return plain slices.
+stage follows, so that thin glue can call any stage. It also carries what
+every stage shares: a cursor that keeps a stage's place in its input, the
+error for a span that does not continue, is not held or has no room, and an
+adapter that hands a source or sink out in short pieces. It has no dependency;
+`brenn_acoustics` depends on it. The Kalman canceller, the beams, the
+selection and the direction estimate are on it. The direction estimate
+reports each reading stamped with the frames it describes, so a caller asks
+for the direction of a span it chooses by running a fresh estimate over that
+span; a beam over a past span is a fresh beam, steered to its angle, run over
+that span of retained microphones. The echo canceller, the high-pass and the
+delay estimates still take and return plain slices.
 
 ## Building
 

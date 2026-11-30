@@ -14,7 +14,7 @@
 use std::f32::consts::PI;
 use std::fmt;
 
-use crate::fft::{self, Complex};
+use crate::fft::{self, Complex, Fft};
 
 /// Narrowing steps of the fractional search, and points per step. Each step
 /// keeps a quarter of the interval, so eight steps resolve the peak to about
@@ -135,6 +135,15 @@ pub fn gcc_phat(a: &[f32], b: &[f32], max_lag: usize) -> Result<Delay, DelayErro
 /// range.
 pub(crate) fn spectrum(signal: &[f32], n: usize, window: bool) -> Vec<Complex> {
     let mut data = vec![Complex::ZERO; n];
+    spectrum_into(signal, window, &Fft::new(n), &mut data);
+    data
+}
+
+/// [`spectrum`] into `data`, transformed by `fft`, allocating nothing: `data`
+/// is overwritten whole, and its length, the transform's, is the `n` that
+/// `signal` is zero-padded to.
+pub(crate) fn spectrum_into(signal: &[f32], window: bool, fft: &Fft, data: &mut [Complex]) {
+    data.fill(Complex::ZERO);
     let peak = signal.iter().fold(0.0f32, |peak, x| peak.max(x.abs()));
     if peak > 0.0 {
         let len = signal.len() as f32;
@@ -147,8 +156,7 @@ pub(crate) fn spectrum(signal: &[f32], n: usize, window: bool) -> Vec<Complex> {
             slot.re = x / peak * taper;
         }
     }
-    fft::forward(&mut data);
-    data
+    fft.forward(data);
 }
 
 /// The share of the band below which [`reference_delay`] refuses a
@@ -828,5 +836,23 @@ mod tests {
                 .unwrap();
             assert_eq!(got.frames, 37, "gain {gain:e}: {got:?}");
         }
+    }
+
+    #[test]
+    fn a_spectrum_into_a_used_buffer_is_the_spectrum_to_the_bit() {
+        let bits = |data: &[Complex]| -> Vec<(u32, u32)> {
+            data.iter()
+                .map(|z| (z.re.to_bits(), z.im.to_bits()))
+                .collect()
+        };
+        let fft = Fft::new(256);
+        let mut data = vec![Complex::new(3.0, -2.0); 256];
+        for (len, window, seed) in [(256, true, 1), (100, false, 2), (256, false, 3)] {
+            let signal = white(len, 0.1, seed);
+            spectrum_into(&signal, window, &fft, &mut data);
+            assert_eq!(bits(&data), bits(&spectrum(&signal, 256, window)));
+        }
+        spectrum_into(&[0.0; 256], true, &fft, &mut data);
+        assert!(data.iter().all(|z| *z == Complex::ZERO));
     }
 }

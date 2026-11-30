@@ -1,9 +1,9 @@
 //! A line of microphones, and the conventions every multi-microphone
 //! algorithm in the crate shares.
 //!
-//! **Channels.** Several microphones are passed as `&[&[f32]]`: one slice per
-//! microphone, in the order the microphones lie along the line, all of one
-//! length.
+//! **Channels.** The microphones are the channels of one
+//! `brenn_stage::FrameSource<f32>`: channel `m` is microphone `m` along the
+//! line.
 //!
 //! **The angle.** A direction is the angle from the array's axis, in
 //! radians, within `[0, pi]`. Angle zero is the direction from the first
@@ -96,35 +96,6 @@ impl LineArray {
     pub fn spacing(&self) -> f32 {
         self.spacing
     }
-}
-
-/// How a block of microphone channels fails the channel convention. Each
-/// module's error enum takes it into its own variants of the same names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BlockFault {
-    MicCount { expected: usize, got: usize },
-    LengthMismatch,
-    NonFinite,
-}
-
-/// The length of `mics`, a block for `expected` microphones. Refuses the
-/// wrong count of channels, channels of different lengths and a sample that
-/// is not finite, in that order.
-pub(crate) fn check_block(mics: &[&[f32]], expected: usize) -> Result<usize, BlockFault> {
-    if mics.len() != expected {
-        return Err(BlockFault::MicCount {
-            expected,
-            got: mics.len(),
-        });
-    }
-    let len = mics[0].len();
-    if mics.iter().any(|c| c.len() != len) {
-        return Err(BlockFault::LengthMismatch);
-    }
-    if !mics.iter().all(|c| c.iter().all(|x| x.is_finite())) {
-        return Err(BlockFault::NonFinite);
-    }
-    Ok(len)
 }
 
 #[cfg(test)]

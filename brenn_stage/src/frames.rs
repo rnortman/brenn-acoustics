@@ -112,14 +112,49 @@ pub fn write<T: Copy, S: FrameSink<T> + ?Sized>(
         .ok()
         .and_then(|len| start.checked_add(len))
         .expect("the frames written end past u64::MAX");
-    let mut rest = Span { start, end };
     let mut from = frames;
-    while !rest.is_empty() {
-        let piece = sink.chunk_mut(channel, rest);
-        let taken = checked_piece(piece.len(), rest);
+    fill_pieces(sink, channel, Span { start, end }, |piece| {
         let (now, later) = from.split_at(piece.len());
         piece.copy_from_slice(now);
         from = later;
+    });
+}
+
+/// Write `value(i)` to frame `span.start() + i` of `channel` of `sink`, for
+/// every frame of `span` in order, across the sink's pieces: for a stage that
+/// computes its output frame by frame.
+///
+/// # Panics
+///
+/// As [`FrameSink::chunk_mut`] for `span`; and when the sink returns a piece
+/// of no frames, or of more frames than remain, for frames that remain.
+pub fn write_with<T, S: FrameSink<T> + ?Sized>(
+    sink: &mut S,
+    channel: usize,
+    span: Span,
+    mut value: impl FnMut(usize) -> T,
+) {
+    let mut i = 0;
+    fill_pieces(sink, channel, span, |piece| {
+        for y in piece {
+            *y = value(i);
+            i += 1;
+        }
+    });
+}
+
+/// Hands `fill` each piece of `span` of `channel` in `sink`, in order.
+fn fill_pieces<T, S: FrameSink<T> + ?Sized>(
+    sink: &mut S,
+    channel: usize,
+    span: Span,
+    mut fill: impl FnMut(&mut [T]),
+) {
+    let mut rest = span;
+    while !rest.is_empty() {
+        let piece = sink.chunk_mut(channel, rest);
+        let taken = checked_piece(piece.len(), rest);
+        fill(piece);
         rest = Span {
             start: rest.start + taken,
             end: rest.end,

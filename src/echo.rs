@@ -305,16 +305,12 @@ mod tests {
     use crate::delay::reference_delay;
     use crate::filter::HighPass;
     use crate::test_signals::{
-        Noise, amplified, bits, convolve, gain_db, low_passed, mean_square, noise_below, power_db,
-        sum, test_path, white,
+        BULK, FS, Noise, REFERENCE_POWER, amplified, bits, convolve, frames, gain_db, low_passed,
+        mean_square, noise_below, out_span, over_noise, power_db, room, sum, test_path, white,
     };
 
-    const FS: usize = 16000;
     const TAPS: usize = 1024;
     const LEAD: usize = 32;
-    const BULK: usize = 40;
-    /// The power of uniform noise of amplitude 0.1.
-    const REFERENCE_POWER: f64 = 0.01 / 3.0;
 
     fn config(echo_delay: usize) -> CancellerConfig {
         CancellerConfig {
@@ -326,21 +322,10 @@ mod tests {
         }
     }
 
-    fn frames(seconds: f64) -> usize {
-        (seconds * FS as f64).round() as usize
-    }
-
     /// A scene of `seconds`, with `lead` frames more so that the output for
     /// the last microphone frame exists.
     fn scene_len(seconds: f64) -> usize {
         frames(seconds) + LEAD
-    }
-
-    /// The test path behind the bulk delay.
-    fn room(decay: f64, seed: u64) -> Vec<f32> {
-        let mut path = vec![0.0; BULK];
-        path.extend(test_path(decay, seed));
-        path
     }
 
     /// Zeros of length `len` with independent bursts from `make` (length,
@@ -373,32 +358,21 @@ mod tests {
         &signal[frames(start)..frames(end)]
     }
 
-    /// The output frames that carry the microphone's frames over
-    /// `[start, end)` seconds.
-    fn out_span(out: &[f32], start: f64, end: f64) -> &[f32] {
-        &out[frames(start) + LEAD..frames(end) + LEAD]
-    }
-
-    /// The output's power over the noise's on the same microphone frames, dB.
-    fn over_noise(out: &[f32], noise: &[f32], start: f64, end: f64) -> f64 {
-        power_db(out_span(out, start, end)) - power_db(span(noise, start, end))
-    }
-
     /// The microphone's power over the output's on the same frames, dB.
     fn reduction(mic: &[f32], out: &[f32], start: f64, end: f64) -> f64 {
-        power_db(span(mic, start, end)) - power_db(out_span(out, start, end))
+        power_db(span(mic, start, end)) - power_db(out_span(out, start, end, LEAD))
     }
 
     /// The output's power over the summed powers of `near` and `noise`, dB.
     fn over_near_and_noise(out: &[f32], near: &[f32], noise: &[f32], start: f64, end: f64) -> f64 {
         let expected = mean_square(span(near, start, end)) + mean_square(span(noise, start, end));
-        power_db(out_span(out, start, end)) - 10.0 * expected.log10()
+        power_db(out_span(out, start, end, LEAD)) - 10.0 * expected.log10()
     }
 
     /// The near end's gain in the output over `[start, end)`, the lead
     /// allowed for.
     fn near_gain(out: &[f32], near: &[f32], start: f64, end: f64) -> f64 {
-        gain_db(out_span(out, start, end), span(near, start, end))
+        gain_db(out_span(out, start, end, LEAD), span(near, start, end))
     }
 
     /// The microphone frame `n - lead`, zero before the start.
@@ -425,10 +399,10 @@ mod tests {
         let delay = reference_delay(&reference[..FS], &mic[..FS], 2000).unwrap();
         assert_eq!(delay.frames, BULK as isize);
         let (_, out) = cancel(delay.frames as usize, &reference, &mic);
-        let early = over_noise(&out, &noise, 0.0, 1.0);
+        let early = over_noise(&out, &noise, 0.0, 1.0, LEAD);
         assert!(early >= 15.0, "over [0, 1] {early} dB over the noise");
         // Converged within 5 s.
-        let late = over_noise(&out, &noise, 5.0, 6.0);
+        let late = over_noise(&out, &noise, 5.0, 6.0, LEAD);
         assert!(late <= 1.5, "over [5, 6] {late} dB over the noise");
     }
 
@@ -442,7 +416,7 @@ mod tests {
         let reference = source[..len].to_vec();
         let noise = noise_below(&echo, 20.0, seed + 2);
         let (_, out) = cancel(0, &reference, &sum(&echo, &noise));
-        over_noise(&out, &noise, 5.0, 6.0)
+        over_noise(&out, &noise, 5.0, 6.0, LEAD)
     }
 
     /// At exactly `LEAD` the echo's direct path sits on tap 0: a mapping one
@@ -492,7 +466,7 @@ mod tests {
         let delay = reference_delay(&reference[..FS], &mic[..FS], 2000).unwrap();
         assert_eq!(delay.frames, BULK as isize, "{delay:?}");
         let (_, out) = cancel(delay.frames as usize, &reference, &mic);
-        over_noise(&out, &noise, 5.0, 6.0)
+        over_noise(&out, &noise, 5.0, 6.0, LEAD)
     }
 
     #[test]
@@ -510,7 +484,7 @@ mod tests {
         let echo = convolve(&reference, &room(200.0, 2));
         let noise = noise_below(&echo, 15.0, 5);
         let (_, out) = cancel(BULK, &reference, &sum(&echo, &noise));
-        let late = over_noise(&out, &noise, 9.0, 10.0);
+        let late = over_noise(&out, &noise, 9.0, 10.0, LEAD);
         assert!(late <= 3.0, "over [9, 10] {late} dB over the noise");
     }
 
@@ -622,10 +596,10 @@ mod tests {
     fn replaced_path_is_followed() {
         let (reference, mic, noise) = changed_path(12.0, 7.0, 1.0);
         let (_, out) = cancel(BULK, &reference, &mic);
-        let after = over_noise(&out, &noise, 7.05, 7.5);
+        let after = over_noise(&out, &noise, 7.05, 7.5, LEAD);
         assert!(after >= 10.0, "over [7.05, 7.5] {after} dB over the noise");
         // Back within 4 s.
-        let late = over_noise(&out, &noise, 11.0, 12.0);
+        let late = over_noise(&out, &noise, 11.0, 12.0, LEAD);
         assert!(late <= 1.5, "over [11, 12] {late} dB over the noise");
     }
 
@@ -634,7 +608,7 @@ mod tests {
         let (reference, mic, noise) = changed_path(14.0, 7.0, 10f32.powf(12.0 / 20.0));
         let (_, out) = cancel(BULK, &reference, &mic);
         // Back within 6 s.
-        let late = over_noise(&out, &noise, 13.0, 14.0);
+        let late = over_noise(&out, &noise, 13.0, 14.0, LEAD);
         assert!(late <= 1.5, "over [13, 14] {late} dB over the noise");
     }
 
@@ -657,7 +631,7 @@ mod tests {
         let mic = sum(&echo, &noise);
         let (canceller, out) = cancel(BULK, &reference, &mic);
         assert_eq!(bits(&out[..silence]), bits(&delayed(&mic, LEAD)[..silence]));
-        let late = over_noise(&out, &noise, 7.0, 8.0);
+        let late = over_noise(&out, &noise, 7.0, 8.0, LEAD);
         assert!(late <= 1.5, "over [7, 8] {late} dB over the noise");
         let largest = canceller.weights.iter().fold(0.0f32, |m, w| m.max(w.abs()));
         assert!(largest <= 2.0, "a coefficient of magnitude {largest}");

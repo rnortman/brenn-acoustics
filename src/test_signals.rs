@@ -89,6 +89,39 @@ pub(crate) fn test_path(decay: f64, seed: u64) -> Vec<f32> {
     path.iter().map(|h| (h / energy.sqrt()) as f32).collect()
 }
 
+/// The echo cancellers' tests' sample rate.
+pub(crate) const FS: usize = 16000;
+
+/// The bulk delay ahead of the test path, in frames.
+pub(crate) const BULK: usize = 40;
+
+/// The power of uniform noise of amplitude 0.1.
+pub(crate) const REFERENCE_POWER: f64 = 0.01 / 3.0;
+
+/// `seconds` in frames at `FS`.
+pub(crate) fn frames(seconds: f64) -> usize {
+    (seconds * FS as f64).round() as usize
+}
+
+/// The test path behind the bulk delay: 1240 taps.
+pub(crate) fn room(decay: f64, seed: u64) -> Vec<f32> {
+    let mut path = vec![0.0; BULK];
+    path.extend(test_path(decay, seed));
+    path
+}
+
+/// The output frames that carry the input frames over `[start, end)`
+/// seconds, in an output `lag` frames late.
+pub(crate) fn out_span(out: &[f32], start: f64, end: f64, lag: usize) -> &[f32] {
+    &out[frames(start) + lag..frames(end) + lag]
+}
+
+/// The output's power over the noise's on the same input frames, dB, in an
+/// output `lag` frames late.
+pub(crate) fn over_noise(out: &[f32], noise: &[f32], start: f64, end: f64, lag: usize) -> f64 {
+    power_db(out_span(out, start, end, lag)) - power_db(&noise[frames(start)..frames(end)])
+}
+
 /// `signal` through `path`, causal, as long as `signal`: frames before the
 /// start count as zero.
 pub(crate) fn convolve(signal: &[f32], path: &[f32]) -> Vec<f32> {

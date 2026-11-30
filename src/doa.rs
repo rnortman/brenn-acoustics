@@ -1,17 +1,21 @@
 //! The direction of arrival of the dominant source on a line of microphones.
 //!
-//! [`Direction`] estimates it at a fixed interval from the microphones' last
-//! stretch of signal. Angles and channels follow the conventions of
+//! [`Direction`] estimates it at a fixed interval from the microphones'
+//! frames. It is a stage on the stage protocol, the `brenn_stage` crate: it
+//! reads the microphones through a [`FrameSource`] and reports each reading
+//! as a [`Message`]. Angles and channels follow the conventions of
 //! [`crate::array`].
 //!
 //! "Frame" is the crate's unit of time, one sample instant, here as in
 //! [`crate::filter`] and [`crate::echo`]. The analysis length is a
 //! [`DirectionConfig::window`] of frames, and a reading's place in the stream
-//! is [`Reading::frame`], a count of frames.
+//! is the span of its message: the frames it describes.
 
-use crate::array::{BlockFault, LineArray, check_block};
-use crate::delay::{spectrum, unit_phasor};
-use crate::fft::Complex;
+use crate::array::LineArray;
+use crate::delay::{spectrum_into, unit_phasor};
+use crate::fft::{Complex, Fft};
+use crate::stage_io::{all_finite, copy_from};
+use brenn_stage::{Cursor, FrameSource, Message, MessageSink, Span, SpanError, Timing, check_held};
 use std::f64::consts::PI;
 use std::fmt;
 
@@ -34,12 +38,11 @@ pub struct DirectionConfig {
     pub min_peak: f32,
 }
 
-/// One estimate of the direction of the dominant source.
+/// One estimate of the direction of the dominant source, the body of a
+/// [`Message`] stamped with the microphones' stream and the `window` frames
+/// it describes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reading {
-    /// How many frames had been fed when the reading was made. The reading
-    /// describes the last `window` of them.
-    pub frame: u64,
     /// The angle from the array's axis in radians, within `[0, pi]`, or
     /// `None` for no estimate.
     pub angle: Option<f32>,
@@ -58,11 +61,10 @@ pub enum DirectionError {
     HopOutOfRange { hop: usize },
     /// The least peak is not within `(0, 1)`.
     MinPeakOutOfRange,
-    /// The block has `got` microphone channels where the array has
-    /// `expected`.
+    /// The microphones have `got` channels where the array has `expected`.
     MicCount { expected: usize, got: usize },
-    /// The block's channels differ in length.
-    LengthMismatch,
+    /// A span does not continue, or the microphones do not hold it.
+    Span(SpanError),
     /// A sample is NaN or infinite.
     NonFinite,
 }
@@ -84,29 +86,25 @@ impl fmt::Display for DirectionError {
                 f,
                 "{got} microphone channels where the array has {expected}"
             ),
-            DirectionError::LengthMismatch => write!(f, "the block's channels differ in length"),
+            DirectionError::Span(error) => error.fmt(f),
             DirectionError::NonFinite => write!(f, "a sample is not finite"),
-        }
-    }
-}
-
-impl From<BlockFault> for DirectionError {
-    fn from(fault: BlockFault) -> DirectionError {
-        match fault {
-            BlockFault::MicCount { expected, got } => DirectionError::MicCount { expected, got },
-            BlockFault::LengthMismatch => DirectionError::LengthMismatch,
-            BlockFault::NonFinite => DirectionError::NonFinite,
         }
     }
 }
 
 impl std::error::Error for DirectionError {}
 
+impl From<SpanError> for DirectionError {
+    fn from(error: SpanError) -> DirectionError {
+        DirectionError::Span(error)
+    }
+}
+
 /// The direction of the dominant source, read every `hop` frames from the
-/// last `window`, fed in blocks.
+/// last `window`.
 ///
 /// **The method** is the steered response power with the phase transform.
-/// Each microphone's last `window` frames are tapered by the raised cosine
+/// Each microphone's `window` frames are tapered by the raised cosine
 /// `0.5 - 0.5 cos(2 pi (i + 0.5) / window)` and transformed. Of the bins
 /// strictly between zero and half the rate, a bin is used when every
 /// microphone's bin has a non-zero magnitude; for each used bin and each
@@ -136,15 +134,32 @@ impl std::error::Error for DirectionError {}
 /// of nearly equal strength can take the estimate in turn from reading to
 /// reading.
 ///
-/// **Delays.** The first reading comes when `window` frames have been fed
-/// and one every `hop` frames after. A reading describes the last `window`
-/// frames fed.
+/// **Readings and their spans.** The first span consumed after construction
+/// or [`Direction::lost`] anchors a grid at its start `a`. Reading `k` is
+/// emitted when frame `a + k * hop + window - 1` is consumed, stamped with
+/// the microphones' stream and the span `[a + k * hop, a + k * hop +
+/// window)`, the frames it describes. A reading is a function of those
+/// frames alone, so any state run over a span of `window` frames gives the
+/// one reading for that span, to the bit, whatever it consumed before the
+/// anchor: this is how a caller asks for the direction of a span it chooses.
+/// A span shorter than `window` gives no reading.
+///
+/// **Timing.** `lag` is `window - 1`, straight after an anchor; once a
+/// reading has been made the next follows within `hop` frames. `context` is
+/// 0: a reading's content does not depend on where the stage started, but
+/// its position does, as readings sit on the grid of the anchor.
 ///
 /// **Cost, per reading**: `M` transforms of `window` points and
 /// `(M - 1) * G * window / 2` complex multiply-adds for the search, each
 /// candidate's phasor advanced from bin to bin. For four microphones 1.54
 /// frames apart at a window of 1024 that is four transforms and about 60 000
-/// multiply-adds. Memory is `M * window` samples and `(M - 1) * G` phasors.
+/// multiply-adds.
+///
+/// **Memory**, allocated at construction and never per call: `M * window`
+/// samples of window, `M * window` complex values of spectra, the
+/// transform's `window / 2` twiddles, `(M - 1) * window / 2` cross terms,
+/// `(M - 1) * G` phasors and `G` sums. A call emits at most
+/// `len / hop + 1` messages for a span of `len` frames, each a `Copy` body.
 #[derive(Clone, Debug)]
 pub struct Direction {
     mics: usize,
@@ -155,18 +170,31 @@ pub struct Direction {
     /// phasor that turns a bin's term back by that candidate's delay from
     /// one bin to the next: `e^(-2 pi i d spacing cos / window)`.
     steps: Vec<(f64, f64)>,
-    /// Per microphone, its last `window` frames, oldest first, zero before
-    /// the start; during a block the block follows them.
-    lines: Vec<Vec<f32>>,
-    /// How many frames have been fed.
-    fed: u64,
-    /// The count of frames fed at which the next reading falls due.
-    due: u64,
+    /// The transform of `window` points.
+    fft: Fft,
+    /// Per microphone, at `m * window`, the window being filled: its first
+    /// `filled` frames, from frame `start` of the stream.
+    lines: Vec<f32>,
+    /// The stream index of the first frame of the window being filled.
+    start: u64,
+    /// Frames of the window being filled that have been consumed.
+    filled: usize,
+    cursor: Cursor,
+    /// Per microphone, at `m * window`, the spectrum of its window.
+    spectra: Vec<Complex>,
+    /// For microphones `d` apart, at `(d - 1) * bins + k`: the sum over
+    /// every such pair of bin `k`'s cross-spectrum divided by its
+    /// magnitude, zero for a bin not used.
+    cross: Vec<Complex>,
+    /// Per microphone, the unit phasor of the bin in hand.
+    phasors: Vec<Complex>,
+    /// Per candidate, its steered response.
+    sums: Vec<f64>,
 }
 
 impl Direction {
-    /// A direction estimate for `array`, nothing fed. Refuses a `window`,
-    /// `hop` or `min_peak` out of range.
+    /// A direction estimate for `array`, nothing consumed. Refuses a
+    /// `window`, `hop` or `min_peak` out of range.
     pub fn new(array: LineArray, config: DirectionConfig) -> Result<Direction, DirectionError> {
         let window = config.window;
         if !(window.is_power_of_two() && (MIN_WINDOW..=MAX_WINDOW).contains(&window)) {
@@ -198,111 +226,159 @@ impl Direction {
             config,
             candidates,
             steps,
-            lines: vec![vec![0.0; window]; mics],
-            fed: 0,
-            due: window as u64,
+            fft: Fft::new(window),
+            lines: vec![0.0; mics * window],
+            start: 0,
+            filled: 0,
+            cursor: Cursor::new(),
+            spectra: vec![Complex::ZERO; mics * window],
+            cross: vec![Complex::ZERO; (mics - 1) * (window / 2)],
+            phasors: vec![Complex::ZERO; mics],
+            sums: vec![0.0; count],
         })
     }
 
-    /// Appends to `readings` every reading that falls due in the block,
-    /// continuing from the previous call, so that any cut of a signal into
-    /// blocks gives the same readings.
+    /// The stage's lag, `window - 1`, and its context, 0, as the
+    /// [type's documentation](Direction) states them.
+    pub fn timing(&self) -> Timing {
+        Timing {
+            lag: self.config.window as u64 - 1,
+            context: 0,
+        }
+    }
+
+    /// Consumes `span` of `mics`, one channel per microphone, continuing from
+    /// the last span consumed, and emits to `messages`, in order, every
+    /// reading whose window the span completes. A span of no frames returns
+    /// at once, having checked and changed nothing.
     ///
-    /// `mics` holds one slice per microphone, every slice of one length. A
-    /// block with the wrong count of channels, channels of different lengths
-    /// or a sample that is not finite is refused whole, leaving the estimate
-    /// and `readings` untouched.
+    /// Refuses, in this order and before anything changes (the estimate and
+    /// `messages` are untouched): microphones of other than the array's
+    /// count of channels, a span that does not start where the last one
+    /// ended (unless it is the first since construction or
+    /// [`Direction::lost`]), a source that does not hold the span, and a
+    /// sample in the span that is not finite.
     pub fn process(
         &mut self,
-        mics: &[&[f32]],
-        readings: &mut Vec<Reading>,
+        mics: &(impl FrameSource<f32> + ?Sized),
+        span: Span,
+        messages: &mut impl MessageSink<Message<Reading>>,
     ) -> Result<(), DirectionError> {
-        check_block(mics, self.mics)?;
-        self.feed(mics, readings);
+        if span.is_empty() {
+            return Ok(());
+        }
+        if mics.channels() != self.mics {
+            return Err(DirectionError::MicCount {
+                expected: self.mics,
+                got: mics.channels(),
+            });
+        }
+        self.cursor.check(span)?;
+        check_held(mics, span)?;
+        if !all_finite(mics, self.mics, span) {
+            return Err(DirectionError::NonFinite);
+        }
+
+        if !self.cursor.anchored() {
+            self.start = span.start();
+            self.filled = 0;
+        }
+        let stream = mics.stream();
+        let window = self.config.window;
+        let hop = self.config.hop;
+        let mut at = span.start();
+        while at < span.end() {
+            let take = ((window - self.filled) as u64).min(span.end() - at);
+            let piece = Span::from_len(at, take).expect("a piece within the span");
+            for m in 0..self.mics {
+                let line = &mut self.lines[m * window..(m + 1) * window];
+                copy_from(mics, m, piece, &mut line[self.filled..]);
+            }
+            self.filled += take as usize;
+            at += take;
+            if self.filled == window {
+                let (angle, peak) = self.estimate();
+                messages.emit(Message {
+                    stream,
+                    span: Span::new(self.start, at).expect("a window ends where it completes"),
+                    body: Reading { angle, peak },
+                });
+                for m in 0..self.mics {
+                    self.lines[m * window..(m + 1) * window].copy_within(hop.., 0);
+                }
+                self.filled = window - hop;
+                self.start += hop as u64;
+            }
+        }
+        self.cursor.advance(span);
         Ok(())
     }
 
-    /// [`Direction::process`] for a block `check_block` has accepted for
-    /// this estimate's count of microphones.
-    pub(crate) fn feed(&mut self, mics: &[&[f32]], readings: &mut Vec<Reading>) {
-        let len = mics[0].len();
-        for (line, block) in self.lines.iter_mut().zip(mics) {
-            line.extend_from_slice(block);
-        }
-        let start = self.fed;
-        let end = start + len as u64;
-        let window = self.config.window;
-        while self.due <= end {
-            let offset = (self.due - start) as usize;
-            let spans: Vec<&[f32]> = self
-                .lines
-                .iter()
-                .map(|line| &line[offset..offset + window])
-                .collect();
-            let (angle, peak) = self.estimate(&spans);
-            readings.push(Reading {
-                frame: self.due,
-                angle,
-                peak,
-            });
-            self.due += self.config.hop as u64;
-        }
-        for line in &mut self.lines {
-            line.drain(..len);
-        }
-        self.fed = end;
+    /// States a discontinuity: frames were lost after the last frame
+    /// consumed. The partial window is dropped and the next span consumed
+    /// anchors a new grid at whatever index it starts. Writes and emits
+    /// nothing, since a reading needs a whole window.
+    pub fn lost(&mut self) {
+        self.filled = 0;
+        self.cursor.lost();
     }
 
-    /// The angle, or `None`, and the peak for one window per microphone.
-    fn estimate(&self, spans: &[&[f32]]) -> (Option<f32>, f32) {
+    /// The angle, or `None`, and the peak for the full window in `lines`.
+    fn estimate(&mut self) -> (Option<f32>, f32) {
         let window = self.config.window;
         let bins = window / 2;
-        let spectra: Vec<Vec<Complex>> = spans.iter().map(|s| spectrum(s, window, true)).collect();
-        // For microphones `d` apart, at `(d - 1) * bins + k`: the sum over
-        // every such pair of bin `k`'s cross-spectrum divided by its
-        // magnitude, zero for a bin not used.
-        let mut cross = vec![Complex::ZERO; (self.mics - 1) * bins];
-        let mut phasors = vec![Complex::ZERO; self.mics];
+        let mics = self.mics;
+        for m in 0..mics {
+            let range = m * window..(m + 1) * window;
+            spectrum_into(
+                &self.lines[range.clone()],
+                true,
+                &self.fft,
+                &mut self.spectra[range],
+            );
+        }
+        self.cross.fill(Complex::ZERO);
         let mut used = 0usize;
         for k in 1..bins {
-            let whole = spectra
-                .iter()
-                .zip(&mut phasors)
-                .all(|(s, slot)| unit_phasor(s[k]).map(|u| *slot = u).is_some());
+            let spectra = &self.spectra;
+            let whole = self.phasors.iter_mut().enumerate().all(|(m, slot)| {
+                unit_phasor(spectra[m * window + k])
+                    .map(|u| *slot = u)
+                    .is_some()
+            });
             if !whole {
                 continue;
             }
             used += 1;
-            for d in 1..self.mics {
-                let term = &mut cross[(d - 1) * bins + k];
-                for i in 0..self.mics - d {
-                    *term = term.add(phasors[i].conj().mul(phasors[i + d]));
+            for d in 1..mics {
+                let term = &mut self.cross[(d - 1) * bins + k];
+                for i in 0..mics - d {
+                    *term = term.add(self.phasors[i].conj().mul(self.phasors[i + d]));
                 }
             }
         }
         if used == 0 {
             return (None, 0.0);
         }
-        let pairs = self.mics * (self.mics - 1) / 2;
+        let pairs = mics * (mics - 1) / 2;
         let scale = 1.0 / (pairs * used) as f64;
         let count = self.candidates.len();
-        let sums: Vec<f64> = (0..count)
-            .map(|g| {
-                let mut total = 0.0;
-                for d in 1..self.mics {
-                    let step = self.steps[(d - 1) * count + g];
-                    let mut turn = step;
-                    for term in &cross[(d - 1) * bins + 1..d * bins] {
-                        total += f64::from(term.re) * turn.0 - f64::from(term.im) * turn.1;
-                        turn = (
-                            turn.0 * step.0 - turn.1 * step.1,
-                            turn.0 * step.1 + turn.1 * step.0,
-                        );
-                    }
+        for g in 0..count {
+            let mut total = 0.0;
+            for d in 1..mics {
+                let step = self.steps[(d - 1) * count + g];
+                let mut turn = step;
+                for term in &self.cross[(d - 1) * bins + 1..d * bins] {
+                    total += f64::from(term.re) * turn.0 - f64::from(term.im) * turn.1;
+                    turn = (
+                        turn.0 * step.0 - turn.1 * step.1,
+                        turn.0 * step.1 + turn.1 * step.0,
+                    );
                 }
-                total * scale
-            })
-            .collect();
+            }
+            self.sums[g] = total * scale;
+        }
+        let sums = &self.sums;
         let best = (1..count).fold(0, |best, g| if sums[g] > sums[best] { g } else { best });
         let peak = sums[best] as f32;
         if 2 * used < bins - 1 || peak < self.config.min_peak {
@@ -326,6 +402,7 @@ mod tests {
     use crate::test_signals::{
         DEGREE, low_passed, plane_wave, sum, test_array, tilted_plane_wave, white, with_noise,
     };
+    use brenn_stage::{Pieces, Planar, StreamKey};
 
     const CONFIG: DirectionConfig = DirectionConfig {
         window: 1024,
@@ -333,22 +410,64 @@ mod tests {
         min_peak: 0.2,
     };
 
-    /// Every reading of `mics` fed as one block to a fresh estimate.
-    fn readings(mics: &[Vec<f32>]) -> Vec<Reading> {
+    const STREAM: StreamKey = StreamKey(3);
+
+    type Found = Vec<Message<Reading>>;
+
+    /// What `direction` emits for `mics`, a stream whose first frame is
+    /// `first`, consumed over `[from, to)` in spans of at most `step` frames,
+    /// read through pieces of at most `most` frames.
+    fn run(
+        direction: &mut Direction,
+        mics: &[Vec<f32>],
+        first: u64,
+        (from, to): (u64, u64),
+        step: u64,
+        most: u64,
+    ) -> Found {
+        let views: Vec<&[f32]> = mics.iter().map(Vec::as_slice).collect();
+        let source = Pieces::new(Planar::new(STREAM, first, &views).unwrap(), most);
+        let mut found = Vec::new();
+        let mut at = from;
+        while at < to {
+            let end = (at + step).min(to);
+            direction
+                .process(&source, Span::new(at, end).unwrap(), &mut |m| found.push(m))
+                .unwrap();
+            at = end;
+        }
+        found
+    }
+
+    /// Every reading of `mics`, a stream from frame 0, consumed as one span
+    /// by a fresh estimate.
+    fn readings(mics: &[Vec<f32>]) -> Found {
+        let len = mics[0].len() as u64;
         let mut direction = Direction::new(test_array(), CONFIG).unwrap();
-        let inputs: Vec<&[f32]> = mics.iter().map(Vec::as_slice).collect();
-        let mut out = Vec::new();
-        direction.process(&inputs, &mut out).unwrap();
-        out
+        run(&mut direction, mics, 0, (0, len), len, u64::MAX)
+    }
+
+    /// A message to the bit: its stream, its span, its angle and its peak.
+    fn key(m: &Message<Reading>) -> (StreamKey, Span, Option<u32>, u32) {
+        (
+            m.stream,
+            m.span,
+            m.body.angle.map(f32::to_bits),
+            m.body.peak.to_bits(),
+        )
+    }
+
+    fn keys(found: &[Message<Reading>]) -> Vec<(StreamKey, Span, Option<u32>, u32)> {
+        found.iter().map(key).collect()
     }
 
     /// The largest error of `readings` from `angle`, in degrees. Panics on a
     /// reading without an angle.
-    fn worst_error(readings: &[Reading], angle: f32) -> f32 {
+    fn worst_error(readings: &[Message<Reading>], angle: f32) -> f32 {
         readings
             .iter()
             .map(|r| {
-                let got = r.angle.unwrap_or_else(|| panic!("no angle in {r:?}"));
+                let got = r.body.angle.unwrap_or_else(|| panic!("no angle in {r:?}"));
                 (got - angle).abs() / DEGREE
             })
             .fold(0.0, f32::max)
@@ -365,12 +484,27 @@ mod tests {
     }
 
     #[test]
+    fn the_timing_is_a_window_less_one_and_no_context() {
+        let direction = Direction::new(test_array(), CONFIG).unwrap();
+        assert_eq!(
+            direction.timing(),
+            Timing {
+                lag: 1023,
+                context: 0
+            }
+        );
+    }
+
+    #[test]
     fn one_plane_wave_alone_peaks_near_one() {
         for angle in [30.0, 90.0, 150.0] {
             let wave = plane_wave(&test_array(), angle * DEGREE, (0.0, 0.5), 4096, 0.1, 501);
             for reading in readings(&wave.mics) {
-                assert!(reading.peak >= 0.95, "source at {angle}: {reading:?}");
-                assert!(reading.peak <= 1.0 + 1e-5, "source at {angle}: {reading:?}");
+                assert!(reading.body.peak >= 0.95, "source at {angle}: {reading:?}");
+                assert!(
+                    reading.body.peak <= 1.0 + 1e-5,
+                    "source at {angle}: {reading:?}"
+                );
             }
         }
     }
@@ -414,8 +548,8 @@ mod tests {
         let found = readings(&vec![vec![0.0; 4096]; 4]);
         assert_eq!(found.len(), 13);
         for reading in found {
-            assert_eq!(reading.angle, None);
-            assert_eq!(reading.peak, 0.0);
+            assert_eq!(reading.body.angle, None);
+            assert_eq!(reading.body.peak, 0.0);
         }
     }
 
@@ -426,8 +560,8 @@ mod tests {
         let lows: Vec<Vec<f32>> = (0..4).map(|m| low_passed(len, 0.1, 581 + m)).collect();
         for (name, mics) in [("white", whites), ("low-passed", lows)] {
             for reading in readings(&mics) {
-                assert_eq!(reading.angle, None, "{name}: {reading:?}");
-                assert!(reading.peak < 0.2, "{name}: {reading:?}");
+                assert_eq!(reading.body.angle, None, "{name}: {reading:?}");
+                assert!(reading.body.peak < 0.2, "{name}: {reading:?}");
             }
         }
     }
@@ -456,16 +590,40 @@ mod tests {
                 min_peak: 0.2,
             };
             let mut direction = Direction::new(test_array(), config).unwrap();
-            let mut found = Vec::new();
-            for start in (0..len).step_by(333) {
-                let end = (start + 333).min(len);
-                let inputs: Vec<&[f32]> = mics.iter().map(|c| &c[start..end]).collect();
-                direction.process(&inputs, &mut found).unwrap();
-            }
-            let frames: Vec<u64> = found.iter().map(|r| r.frame).collect();
+            let found = run(&mut direction, &mics, 0, (0, len as u64), 333, u64::MAX);
+            let ends: Vec<u64> = found.iter().map(|r| r.span.end()).collect();
             let want: Vec<u64> = (window..=len).step_by(hop).map(|f| f as u64).collect();
-            assert_eq!(frames, want, "window {window}, hop {hop}");
+            assert_eq!(ends, want, "window {window}, hop {hop}");
+            assert!(
+                found
+                    .iter()
+                    .all(|r| r.span.len() == window as u64 && r.stream == STREAM),
+                "window {window}, hop {hop}"
+            );
         }
+    }
+
+    #[test]
+    fn readings_sit_on_the_grid_of_the_anchor() {
+        let len = 3000;
+        let first = 5000;
+        let mics: Vec<Vec<f32>> = (0..4).map(|m| white(len, 0.1, 691 + m)).collect();
+        let anchor = first + 37;
+        let mut direction = Direction::new(test_array(), CONFIG).unwrap();
+        let found = run(
+            &mut direction,
+            &mics,
+            first,
+            (anchor, first + len as u64),
+            211,
+            13,
+        );
+        let starts: Vec<u64> = found.iter().map(|r| r.span.start()).collect();
+        let want: Vec<u64> = (0..)
+            .map(|k| anchor + k * 256)
+            .take_while(|s| s + 1024 <= first + len as u64)
+            .collect();
+        assert_eq!(starts, want);
     }
 
     #[test]
@@ -474,38 +632,69 @@ mod tests {
         let wave = plane_wave(&test_array(), 70.0 * DEGREE, (0.0, 0.5), len, 0.1, 631);
         let mics = with_noise(&wave.mics, 0.01, 641);
         let whole = readings(&mics);
+        assert!(!whole.is_empty());
+        // A used state: it has consumed a stretch and made readings of its own.
+        let mut used = Direction::new(test_array(), CONFIG).unwrap();
+        run(&mut used, &mics, 0, (0, 2900), 2900, u64::MAX);
         for reading in &whole {
-            let end = reading.frame as usize;
-            let tail: Vec<Vec<f32>> = mics.iter().map(|c| c[end - 1024..end].to_vec()).collect();
-            let alone = readings(&tail);
-            assert_eq!(alone.len(), 1);
-            assert_eq!(
-                alone[0].angle.map(f32::to_bits),
-                reading.angle.map(f32::to_bits)
-            );
-            assert_eq!(alone[0].peak.to_bits(), reading.peak.to_bits());
+            let span = (reading.span.start(), reading.span.end());
+            let mut fresh = Direction::new(test_array(), CONFIG).unwrap();
+            let alone = run(&mut fresh, &mics, 0, span, 1024, 7);
+            assert_eq!(keys(&alone), keys(&[*reading]));
+            used.lost();
+            let again = run(&mut used, &mics, 0, span, 100, 7);
+            assert_eq!(keys(&again), keys(&[*reading]));
         }
     }
 
     #[test]
-    fn any_cut_into_blocks_gives_the_same_readings() {
+    fn any_cut_into_spans_and_pieces_gives_the_same_readings() {
         let len = 4096;
         let wave = plane_wave(&test_array(), 50.0 * DEGREE, (0.0, 0.5), len, 0.1, 651);
         let mics = with_noise(&wave.mics, 0.01, 661);
         let whole = readings(&mics);
-        let key = |r: &Reading| (r.frame, r.angle.map(f32::to_bits), r.peak.to_bits());
-        for block in [1, 7, 160] {
+        for (step, most) in [(1, u64::MAX), (7, u64::MAX), (160, u64::MAX), (333, 5)] {
             let mut direction = Direction::new(test_array(), CONFIG).unwrap();
-            let mut found = Vec::new();
-            for start in (0..len).step_by(block) {
-                let end = (start + block).min(len);
-                let inputs: Vec<&[f32]> = mics.iter().map(|c| &c[start..end]).collect();
-                direction.process(&inputs, &mut found).unwrap();
-            }
-            let got: Vec<_> = found.iter().map(key).collect();
-            let want: Vec<_> = whole.iter().map(key).collect();
-            assert_eq!(got, want, "blocks of {block}");
+            let found = run(&mut direction, &mics, 0, (0, len as u64), step, most);
+            assert_eq!(
+                keys(&found),
+                keys(&whole),
+                "spans of {step}, pieces of {most}"
+            );
         }
+    }
+
+    #[test]
+    fn lost_drops_the_partial_window_and_reanchors() {
+        let len = 4096;
+        let mics: Vec<Vec<f32>> = (0..4).map(|m| white(len, 0.1, 701 + m)).collect();
+        let mut direction = Direction::new(test_array(), CONFIG).unwrap();
+        direction.lost();
+        assert!(run(&mut direction, &mics, 0, (0, 700), 700, u64::MAX).is_empty());
+        direction.lost();
+        direction.lost();
+        // Anchored again lower than where it was, the grid starts there.
+        let found = run(&mut direction, &mics, 0, (300, 2000), 2000, u64::MAX);
+        let mut fresh = Direction::new(test_array(), CONFIG).unwrap();
+        let want = run(&mut fresh, &mics, 0, (300, 2000), 2000, u64::MAX);
+        assert_eq!(found[0].span, Span::new(300, 1324).unwrap());
+        assert_eq!(keys(&found), keys(&want));
+    }
+
+    #[test]
+    fn an_empty_span_returns_at_once() {
+        let mics = vec![vec![0.5f32; 10]; 4];
+        let views: Vec<&[f32]> = mics.iter().map(Vec::as_slice).collect();
+        let source = Planar::new(STREAM, 0, &views).unwrap();
+        let mut direction = Direction::new(test_array(), CONFIG).unwrap();
+        let mut none = |_: Message<Reading>| panic!("a reading of no frames");
+        let far = Span::new(99, 99).unwrap();
+        assert_eq!(direction.process(&source, far, &mut none), Ok(()));
+        assert!(!direction.cursor.anchored());
+        let span = Span::new(0, 10).unwrap();
+        assert_eq!(direction.process(&source, span, &mut none), Ok(()));
+        assert_eq!(direction.process(&source, far, &mut none), Ok(()));
+        assert_eq!(direction.cursor.end(), 10);
     }
 
     #[test]
@@ -555,30 +744,29 @@ mod tests {
         assert_eq!(with(1024, 1024, 0.999), None);
     }
 
+    /// The case of microphone channels of different lengths is not here: a
+    /// source has one length for all its channels, and `Planar::new` refuses
+    /// slices of different lengths.
     #[test]
     fn a_bad_block_is_refused_and_changes_nothing() {
         let first: Vec<Vec<f32>> = (0..4).map(|m| white(1000, 0.1, 671 + m)).collect();
         let second: Vec<Vec<f32>> = (0..4).map(|m| white(1000, 0.1, 681 + m)).collect();
-        let feed = |direction: &mut Direction, mics: &[Vec<f32>]| -> Vec<Reading> {
-            let inputs: Vec<&[f32]> = mics.iter().map(Vec::as_slice).collect();
-            let mut found = Vec::new();
-            direction.process(&inputs, &mut found).unwrap();
-            found
-        };
         let mut clean = Direction::new(test_array(), CONFIG).unwrap();
         let mut refused = Direction::new(test_array(), CONFIG).unwrap();
-        feed(&mut clean, &first);
-        feed(&mut refused, &first);
+        run(&mut clean, &first, 0, (0, 1000), 1000, u64::MAX);
+        run(&mut refused, &first, 0, (0, 1000), 1000, u64::MAX);
 
         let good: Vec<&[f32]> = second.iter().map(Vec::as_slice).collect();
-        let short = &second[3][..999];
         let mut nan = second[2].clone();
         nan[500] = f32::NAN;
         let mut infinite = second[1].clone();
         infinite[0] = f32::INFINITY;
-        let cases: Vec<(Vec<&[f32]>, DirectionError)> = vec![
+        let next = Span::new(1000, 2000).unwrap();
+        let cases: Vec<(Vec<&[f32]>, u64, Span, DirectionError)> = vec![
             (
                 good[..3].to_vec(),
+                1000,
+                next,
                 DirectionError::MicCount {
                     expected: 4,
                     got: 3,
@@ -586,45 +774,65 @@ mod tests {
             ),
             (
                 vec![good[0], good[1], good[2], good[3], good[0]],
+                1000,
+                next,
                 DirectionError::MicCount {
                     expected: 4,
                     got: 5,
                 },
             ),
             (
-                vec![good[0], good[1], good[2], short],
-                DirectionError::LengthMismatch,
+                good.clone(),
+                1001,
+                Span::new(1001, 2001).unwrap(),
+                DirectionError::Span(SpanError::NotContinuous {
+                    expected: 1000,
+                    got: 1001,
+                }),
+            ),
+            (
+                good.clone(),
+                1001,
+                next,
+                DirectionError::Span(SpanError::NotHeld {
+                    asked: next,
+                    held: Span::new(1001, 2001).unwrap(),
+                }),
             ),
             (
                 vec![good[0], good[1], &nan, good[3]],
+                1000,
+                next,
                 DirectionError::NonFinite,
             ),
             (
                 vec![good[0], &infinite, good[2], good[3]],
+                1000,
+                next,
                 DirectionError::NonFinite,
             ),
         ];
-        let sentinel = Reading {
-            frame: 7,
-            angle: Some(1.0),
-            peak: 0.5,
-        };
-        for (inputs, error) in cases {
-            let mut found = vec![sentinel];
-            assert_eq!(refused.process(&inputs, &mut found), Err(error));
+        for (inputs, first, span, error) in cases {
+            let source = Planar::new(STREAM, first, &inputs).unwrap();
+            let mut touched = false;
             assert_eq!(
-                found,
-                vec![sentinel],
-                "{error:?}: the readings were touched"
+                refused.process(&source, span, &mut |_| touched = true),
+                Err(error)
             );
+            assert!(!touched, "{error:?}: a reading was emitted");
         }
-        let want = feed(&mut clean, &second);
-        let got = feed(&mut refused, &second);
+        let want = run(&mut clean, &second, 1000, (1000, 2000), 1000, u64::MAX);
+        let got = run(&mut refused, &second, 1000, (1000, 2000), 1000, u64::MAX);
         assert!(!want.is_empty());
-        let key = |r: &Reading| (r.frame, r.angle.map(f32::to_bits), r.peak.to_bits());
-        assert_eq!(
-            got.iter().map(key).collect::<Vec<_>>(),
-            want.iter().map(key).collect::<Vec<_>>()
-        );
+        assert_eq!(keys(&got), keys(&want));
+    }
+
+    #[test]
+    fn a_span_error_reads_as_the_span_error() {
+        let error = SpanError::NotContinuous {
+            expected: 4,
+            got: 9,
+        };
+        assert_eq!(DirectionError::from(error).to_string(), error.to_string());
     }
 }

@@ -52,9 +52,13 @@ host, and the gate never will.
   changes no interface.
 - A stage added or reworked here follows `brenn_stage`'s conventions, stated
   in its module documentation, and carries a no-allocation test: a test
-  binary of its own with a counting global allocator, as
-  `tests/kalman_no_alloc.rs`. `kalman_echo` is on the protocol; `echo`,
-  `beam`, `filter`, `delay` and `doa` are still on slice interfaces.
+  binary of its own with the counting global allocator of
+  `tests/counting_alloc/mod.rs` and the signals of `tests/signals/mod.rs`, as
+  `tests/kalman_no_alloc.rs`; it joins by its name in `NO_ALLOC` in
+  `BUILD.bazel`, which declares the binary and names it to the Cargo and
+  format checks. `kalman_echo`,
+  `beam` and `doa` are on the protocol; `echo`, `filter` and `delay` are
+  still on slice interfaces.
 - The Cargo manifests exist for Cargo consumers: the root `Cargo.toml` is a
   workspace whose members are the root package and `brenn_stage`, each crate
   with its own manifest. `//tools/cargo_check:cargo_check_test` runs the

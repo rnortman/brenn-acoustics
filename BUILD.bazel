@@ -17,7 +17,23 @@ SRCS = [
     "src/filter.rs",
     "src/kalman_echo.rs",
     "src/lib.rs",
+    "src/stage_io.rs",
     "src/test_signals.rs",
+]
+
+# The stages held to allocating nothing per call. Each has a test binary of
+# its own, `:<stage>_no_alloc_test` with root `tests/<stage>_no_alloc.rs`,
+# since a counting global allocator needs one; the binaries share
+# NO_ALLOC_SHARED.
+NO_ALLOC = [
+    "beam",
+    "doa",
+    "kalman",
+]
+
+NO_ALLOC_SHARED = [
+    "tests/counting_alloc/mod.rs",
+    "tests/signals/mod.rs",
 ]
 
 exports_files(
@@ -28,10 +44,10 @@ exports_files(
 # The Cargo build's inputs, for //tools/cargo_check:cargo_check_test.
 filegroup(
     name = "cargo_sources",
-    srcs = [
-        "Cargo.toml",
-        "tests/kalman_no_alloc.rs",
-    ] + SRCS,
+    srcs = ["Cargo.toml"] + SRCS + NO_ALLOC_SHARED + [
+        "tests/%s_no_alloc.rs" % stage
+        for stage in NO_ALLOC
+    ],
     visibility = ["//tools/cargo_check:__pkg__"],
 )
 
@@ -57,22 +73,25 @@ rust_test(
     ],
 )
 
-# The canceller allocates nothing per call. A counting global allocator needs
-# a test binary of its own. Built as the unit tests are.
-rust_test(
-    name = "kalman_no_alloc_test",
-    size = "small",
-    srcs = ["tests/kalman_no_alloc.rs"],
-    edition = "2024",
-    rustc_flags = [
-        "-Copt-level=3",
-        "-Cdebug-assertions=on",
-    ],
-    deps = [
-        ":brenn_acoustics",
-        "//brenn_stage",
-    ],
-)
+# The no-allocation binaries of NO_ALLOC, built as the unit tests are.
+[
+    rust_test(
+        name = "%s_no_alloc_test" % stage,
+        size = "small",
+        srcs = ["tests/%s_no_alloc.rs" % stage] + NO_ALLOC_SHARED,
+        crate_root = "tests/%s_no_alloc.rs" % stage,
+        edition = "2024",
+        rustc_flags = [
+            "-Copt-level=3",
+            "-Cdebug-assertions=on",
+        ],
+        deps = [
+            ":brenn_acoustics",
+            "//brenn_stage",
+        ],
+    )
+    for stage in NO_ALLOC
+]
 
 rustfmt_test(
     name = "rustfmt_test",
@@ -80,6 +99,5 @@ rustfmt_test(
     targets = [
         ":brenn_acoustics",
         ":brenn_acoustics_test",
-        ":kalman_no_alloc_test",
-    ],
+    ] + [":%s_no_alloc_test" % stage for stage in NO_ALLOC],
 )

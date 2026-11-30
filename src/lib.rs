@@ -14,8 +14,12 @@
 //!   ([`kalman_echo::KalmanCanceller`]). It is a stage on the stage protocol,
 //!   the `brenn_stage` crate: it reads and writes frames through
 //!   `brenn_stage::FrameSource` and `brenn_stage::FrameSink` and reports
-//!   through messages. The other modules take and return plain slices.
+//!   through messages.
 //! - [`filter`]: a high-pass to put ahead of either ([`filter::HighPass`]).
+//!
+// TODO(stages-not-on-protocol-echo-filter-delay): move these onto the
+// stage protocol and remove the sentence below.
+//! [`echo`], [`filter`] and [`delay`] take and return plain slices.
 //!
 //! [`delay`], [`echo`] and [`filter`] compose as follows; [`kalman_echo`]
 //! composes as its own documentation says. High-pass the reference and each
@@ -29,13 +33,16 @@
 //! For a line of microphones:
 //!
 //! - [`array`]: the line's geometry ([`array::LineArray`]) and the
-//!   conventions every multi-microphone algorithm shares: how channels are
-//!   passed and how a direction is measured.
-//! - [`beam`]: delay-and-sum beams at fixed angles, fed in blocks
-//!   ([`beam::FixedBeams`]), and one channel that moves to the beam nearest
-//!   the dominant source's direction ([`beam::SelectedBeam`]).
+//!   conventions every multi-microphone stage on it shares: the microphones
+//!   as the channels of one frame source, and how a direction is measured.
+//! - [`beam`]: three stages on the stage protocol. Delay-and-sum beams whose
+//!   angles can be set at any time ([`beam::FixedBeams`]); a decision, from
+//!   direction readings, of which beam of a fixed set the dominant source is
+//!   on ([`beam::Selector`]); and one channel on one beam of a fixed set,
+//!   moved with a fade when it is told ([`beam::SelectedBeam`]).
 //! - [`doa`]: the direction of the dominant source, read at a fixed
-//!   interval ([`doa::Direction`]).
+//!   interval and reported as messages stamped with the frames each reading
+//!   describes ([`doa::Direction`]), a stage on the stage protocol.
 
 pub mod array;
 pub mod beam;
@@ -45,5 +52,6 @@ pub mod echo;
 mod fft;
 pub mod filter;
 pub mod kalman_echo;
+mod stage_io;
 #[cfg(test)]
 mod test_signals;

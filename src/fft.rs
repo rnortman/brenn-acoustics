@@ -49,15 +49,8 @@ impl Complex {
     }
 }
 
-/// The forward transform, in place: `X[k] = sum_n x[n] e^(-2 pi i k n / N)`.
-///
-/// Panics unless the length is a power of two.
-pub(crate) fn forward(data: &mut [Complex]) {
-    Fft::new(data.len()).forward(data);
-}
-
-/// The inverse transform, in place, scaled by `1 / N`, so that
-/// `inverse(forward(x)) == x` up to rounding.
+/// The inverse transform, in place, scaled by `1 / N`, so that it undoes
+/// [`Fft::forward`] up to rounding.
 ///
 /// Panics unless the length is a power of two.
 pub(crate) fn inverse(data: &mut [Complex]) {
@@ -183,7 +176,7 @@ mod tests {
         for n in [1, 2, 4, 8, 16, 64, 256, 512] {
             let input = signal(n);
             let mut data = input.clone();
-            forward(&mut data);
+            Fft::new(n).forward(&mut data);
             let expected = by_definition(&input, -1.0);
             let tolerance = 1e-4 * n as f64;
             for (k, (got, want)) in data.iter().zip(&expected).enumerate() {
@@ -218,7 +211,7 @@ mod tests {
         for n in [1, 2, 8, 128, 1024] {
             let input = signal(n);
             let mut data = input.clone();
-            forward(&mut data);
+            Fft::new(n).forward(&mut data);
             inverse(&mut data);
             for (t, (got, want)) in data.iter().zip(&input).enumerate() {
                 assert!(
@@ -232,6 +225,6 @@ mod tests {
     #[test]
     #[should_panic(expected = "not a power of two")]
     fn refuses_a_length_that_is_not_a_power_of_two() {
-        forward(&mut [Complex::ZERO; 6]);
+        Fft::new(6).forward(&mut [Complex::ZERO; 6]);
     }
 }
