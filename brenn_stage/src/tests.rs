@@ -1,7 +1,7 @@
 use crate::{
-    ClockError, ClockId, ClockSpec, Cursor, FrameSink, FrameSource, Message, MessageSink, Pieces,
-    Planar, PlanarError, PlanarMut, Span, SpanError, StreamClocks, StreamKey, check_held,
-    check_room, chunks, write, write_with,
+    Address, Addressed, ClockError, ClockId, ClockSpec, Cursor, EpochId, FrameSink, FrameSource,
+    Message, MessageSink, Pieces, Planar, PlanarError, PlanarMut, Span, SpanError, StreamClocks,
+    StreamKey, check_held, check_room, chunks, write, write_with,
 };
 use core::num::NonZeroU32;
 
@@ -526,6 +526,26 @@ fn a_closure_is_a_message_sink() {
     let mut count = 0;
     say(&mut |_| count += 1, 5);
     assert_eq!(count, 5);
+}
+
+#[test]
+fn an_addressed_message_keeps_stream_span_and_body_and_takes_the_epoch() {
+    let message = Message {
+        stream: StreamKey(4),
+        span: span(256, 512),
+        body: 7u8,
+    };
+    assert_eq!(
+        message.addressed(EpochId(0xfeed_beef)),
+        Addressed {
+            address: Address {
+                stream: StreamKey(4),
+                epoch: EpochId(0xfeed_beef),
+                span: span(256, 512),
+            },
+            body: 7u8,
+        }
+    );
 }
 
 fn clock(id: u32, hz: u32) -> ClockSpec {

@@ -62,6 +62,26 @@ pub struct Address {
     pub span: Span,
 }
 
+/// A body under its full address: the form a [`Message`] takes when it
+/// leaves the memory its indices mean something in, a record or a wire.
+///
+/// The span is indices of the stream's clock in the one epoch the address
+/// names. A message a stage emits covers no break; the envelope neither
+/// checks that nor does anything at one. It compares nothing: two values of
+/// different epochs or streams are told apart by their addresses and by
+/// nothing else. Glue's: no stage takes or emits one. Glue makes one with
+/// [`Message::addressed`].
+///
+/// [`Message`]: crate::Message
+/// [`Message::addressed`]: crate::Message::addressed
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Addressed<B> {
+    /// Which stream, which epoch of its clock, and which indices in it.
+    pub address: Address,
+    /// What is said: what its type says. The envelope assumes nothing of it.
+    pub body: B,
+}
+
 /// Why [`StreamClocks::register`] or [`StreamClocks::shared`] refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockError {

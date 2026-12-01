@@ -12,7 +12,8 @@
 //!
 //! - [`Span`]: a half-open run of frame indices; [`StreamKey`]: which stream.
 //! - [`ClockId`], [`EpochId`], [`ClockSpec`] and [`Address`]: which clock,
-//!   which epoch, a clock's description and the full address of a span; and
+//!   which epoch, a clock's description and the full address of a span;
+//!   [`Addressed`], a message's body under its full address; and
 //!   [`StreamClocks`], the table in which glue holds which clock each stream
 //!   is on. These are glue's; no stage takes them.
 //! - [`FrameSource`] and [`FrameSink`]: read and write access to a stream's
@@ -63,9 +64,9 @@
 //! Where each part of an address is held: a stage is handed stream keys and
 //! spans and never an epoch or a clock. Glue holds, in a [`StreamClocks`],
 //! which clock each stream is on, and beside it the identity of the epoch of
-//! each clock whose frames it holds. Glue gives a span or a message its full
-//! address, an [`Address`], when it leaves the memory the indices mean
-//! something in: a record, a wire.
+//! each clock whose frames it holds. Glue gives a span its full address, an
+//! [`Address`], and a message its full address as an [`Addressed`], when it
+//! leaves the memory the indices mean something in: a record, a wire.
 //!
 //! # Conventions
 //!
@@ -161,7 +162,7 @@ mod planar;
 #[cfg(test)]
 mod tests;
 
-pub use clock::{Address, ClockError, ClockId, ClockSpec, EpochId, StreamClocks};
+pub use clock::{Address, Addressed, ClockError, ClockId, ClockSpec, EpochId, StreamClocks};
 pub use cursor::{Cursor, SpanError, check_held, check_room};
 pub use frames::{FrameSink, FrameSource, chunks, write, write_with};
 pub use pieces::Pieces;
@@ -253,12 +254,13 @@ pub struct StreamKey(pub u32);
 /// the span of it the body describes.
 ///
 /// The span is of frames of the stream's clock, in one epoch. The envelope
-/// names no epoch: glue holds it beside its [`StreamClocks`], and gives a
-/// message that leaves the memory its indices mean something in its
-/// [`Address`]. A message a stage emits covers no break: the stage is told of
-/// each one, and what it emits there belongs to the side before. The envelope
-/// itself does not check that, and does nothing at a break. A message is
-/// about a stream; one about no stream has no envelope here.
+/// names no epoch: glue holds it beside its [`StreamClocks`], and a message
+/// that leaves the memory its indices mean something in becomes an
+/// [`Addressed`] by [`Message::addressed`]. A message a stage emits covers no
+/// break: the stage is told of each one, and what it emits there belongs to
+/// the side before. The envelope itself does not check that, and does nothing
+/// at a break. A message is about a stream; one about no stream has no
+/// envelope here.
 // TODO(clock-relation-and-event-bodies): a relation between two clocks, and
 // the events it is computed from, some of which are about no stream, have no
 // message body and may not fit this envelope.
@@ -271,6 +273,25 @@ pub struct Message<B> {
     pub span: Span,
     /// What is said: what its type says. The envelope assumes nothing of it.
     pub body: B,
+}
+
+impl<B> Message<B> {
+    /// The message under its full address: its stream, `epoch` and its span,
+    /// with its body.
+    ///
+    /// `epoch` is the epoch of the message's stream's clock when the message
+    /// was emitted, which glue holds beside its [`StreamClocks`]; it is not
+    /// checked. No index changes.
+    pub fn addressed(self, epoch: EpochId) -> Addressed<B> {
+        Addressed {
+            address: Address {
+                stream: self.stream,
+                epoch,
+                span: self.span,
+            },
+            body: self.body,
+        }
+    }
 }
 
 /// Where a stage puts its messages.
