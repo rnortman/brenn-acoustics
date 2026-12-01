@@ -54,6 +54,10 @@ from the beams, so the output can be moved by readings from anywhere.
 Nothing yet follows a delay that changes, and nothing models a loudspeaker's
 distortion.
 
+`brenn_acoustics::level::mean_square` is a channel's mean square over a span
+of a frame source, at the source's own scale: a stage without state, read
+over any span the source holds, allocating nothing.
+
 A second crate, `brenn_stage`, is the stage protocol: the vocabulary a stage
 of an audio pipeline is written in (a span of frame indices, read and write
 access to a stream's frames in pieces, messages stamped with the stream and

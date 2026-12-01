@@ -16,6 +16,7 @@ SRCS = [
     "src/fft.rs",
     "src/filter.rs",
     "src/kalman_echo.rs",
+    "src/level.rs",
     "src/lib.rs",
     "src/stage_io.rs",
     "src/test_signals.rs",
@@ -29,6 +30,7 @@ NO_ALLOC = [
     "beam",
     "doa",
     "kalman",
+    "level",
 ]
 
 NO_ALLOC_SHARED = [

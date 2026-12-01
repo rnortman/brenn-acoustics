@@ -25,6 +25,8 @@
 //!   `brenn_stage::FrameSource` and `brenn_stage::FrameSink` and reports
 //!   through messages.
 //! - [`filter`]: a high-pass to put ahead of either ([`filter::HighPass`]).
+//! - [`level`]: a channel's mean square over a span of a frame source
+//!   ([`level::mean_square`]), a stage without state on the stage protocol.
 //!
 // TODO(stages-not-on-protocol-echo-filter-delay): move these onto the
 // stage protocol and remove the sentence below.
@@ -61,6 +63,7 @@ pub mod echo;
 mod fft;
 pub mod filter;
 pub mod kalman_echo;
+pub mod level;
 mod stage_io;
 #[cfg(test)]
 mod test_signals;
