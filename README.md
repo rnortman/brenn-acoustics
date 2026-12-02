@@ -86,9 +86,10 @@ went missing in unknown number; a frame's full address is its stream, its
 clock's epoch and its index. It carries the identities of clocks and epochs,
 a clock's nominal rate, the full address of a span, the envelope in which
 glue carries a message under its full address once it leaves the pipeline
-(`Addressed`, made by `Message::addressed`), and the table in which
+(`Addressed`, made by `Message::addressed`), the table in which
 glue holds which clock each stream is on and asks whether streams it is
-about to hand to one call share one. Every stage states what it assumes of
+about to hand to one call share one (`StreamClocks`), and beside it the
+identity of the epoch each clock is in (`ClockEpochs`). Every stage states what it assumes of
 clocks; each assumes its inputs share one. No stage that crosses clocks
 exists yet.
 

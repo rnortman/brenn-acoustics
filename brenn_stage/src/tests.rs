@@ -1,7 +1,7 @@
 use crate::{
-    Address, Addressed, ClockError, ClockId, ClockSpec, Cursor, EpochId, FrameSink, FrameSource,
-    Message, MessageSink, Pieces, Planar, PlanarError, PlanarMut, Span, SpanError, StreamClocks,
-    StreamKey, check_held, check_room, chunks, write, write_with,
+    Address, Addressed, ClockEpochs, ClockError, ClockId, ClockSpec, Cursor, EpochId, FrameSink,
+    FrameSource, Message, MessageSink, Pieces, Planar, PlanarError, PlanarMut, Span, SpanError,
+    StreamClocks, StreamKey, check_held, check_room, chunks, write, write_with,
 };
 use core::num::NonZeroU32;
 
@@ -691,7 +691,7 @@ fn clock_errors_say_what_was_refused() {
     assert_eq!(
         texts,
         [
-            "the table holds 4 streams and has no room",
+            "the table holds 4 entries and has no room",
             "stream 11 is registered already",
             "clock 1 is registered at 16000 Hz and was offered at 48000 Hz",
             "no stream was named",
@@ -699,4 +699,60 @@ fn clock_errors_say_what_was_refused() {
             "stream 10 is on clock 1 and stream 20 on clock 2",
         ]
     );
+}
+
+#[test]
+fn a_first_epoch_and_the_same_identity_again_end_nothing() {
+    let mut epochs = ClockEpochs::<2>::new();
+    assert_eq!(epochs.of(ClockId(1)), None);
+    assert_eq!(epochs.began(ClockId(1), EpochId(7)), Ok(None));
+    assert_eq!(epochs.of(ClockId(1)), Some(EpochId(7)));
+    assert_eq!(epochs.began(ClockId(1), EpochId(7)), Ok(None));
+    assert_eq!(epochs.of(ClockId(1)), Some(EpochId(7)));
+}
+
+#[test]
+fn another_identity_returns_the_epoch_it_ends() {
+    let mut epochs = ClockEpochs::<2>::default();
+    epochs.began(ClockId(1), EpochId(7)).unwrap();
+    assert_eq!(epochs.began(ClockId(1), EpochId(3)), Ok(Some(EpochId(7))));
+    assert_eq!(epochs.of(ClockId(1)), Some(EpochId(3)));
+    assert_eq!(epochs.began(ClockId(1), EpochId(7)), Ok(Some(EpochId(3))));
+    assert_eq!(epochs.of(ClockId(1)), Some(EpochId(7)));
+}
+
+#[test]
+fn two_clocks_hold_two_epochs() {
+    let mut epochs = ClockEpochs::<2>::new();
+    epochs.began(ClockId(1), EpochId(7)).unwrap();
+    epochs.began(ClockId(2), EpochId(7)).unwrap();
+    assert_eq!(epochs.began(ClockId(2), EpochId(9)), Ok(Some(EpochId(7))));
+    assert_eq!(epochs.of(ClockId(1)), Some(EpochId(7)));
+    assert_eq!(epochs.of(ClockId(2)), Some(EpochId(9)));
+    assert_eq!(epochs.of(ClockId(3)), None);
+}
+
+#[test]
+fn a_clock_beyond_the_capacity_is_refused_and_changes_nothing() {
+    let mut epochs = ClockEpochs::<2>::new();
+    epochs.began(ClockId(1), EpochId(7)).unwrap();
+    epochs.began(ClockId(2), EpochId(8)).unwrap();
+    let before = epochs.clone();
+    assert_eq!(
+        epochs.began(ClockId(3), EpochId(9)),
+        Err(ClockError::Full { capacity: 2 })
+    );
+    assert_eq!(epochs, before);
+    assert_eq!(epochs.of(ClockId(3)), None);
+    assert_eq!(epochs.began(ClockId(2), EpochId(9)), Ok(Some(EpochId(8))));
+}
+
+#[test]
+fn a_capacity_of_zero_refuses_every_clock() {
+    let mut epochs = ClockEpochs::<0>::default();
+    assert_eq!(
+        epochs.began(ClockId(0), EpochId(0)),
+        Err(ClockError::Full { capacity: 0 })
+    );
+    assert_eq!(epochs.of(ClockId(0)), None);
 }

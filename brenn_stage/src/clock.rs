@@ -82,12 +82,14 @@ pub struct Addressed<B> {
     pub body: B,
 }
 
-/// Why [`StreamClocks::register`] or [`StreamClocks::shared`] refused.
+/// Why [`StreamClocks::register`], [`StreamClocks::shared`] or
+/// [`ClockEpochs::began`] refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockError {
-    /// The table holds as many streams as it can.
+    /// The table holds as many entries as it can: streams in a
+    /// [`StreamClocks`], clocks in a [`ClockEpochs`].
     Full {
-        /// The most streams it holds.
+        /// The most entries it holds.
         capacity: usize,
     },
     /// The stream is registered already, on whatever clock.
@@ -128,7 +130,7 @@ impl fmt::Display for ClockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ClockError::Full { capacity } => {
-                write!(f, "the table holds {capacity} streams and has no room")
+                write!(f, "the table holds {capacity} entries and has no room")
             }
             ClockError::StreamRegistered { stream } => {
                 write!(f, "stream {} is registered already", stream.0)
@@ -260,5 +262,66 @@ impl<const N: usize> StreamClocks<N> {
             .flatten()
             .find(|(key, _)| *key == stream)
             .map(|&(_, spec)| spec)
+    }
+}
+
+/// The identity of the epoch each clock is in, for at most `N` clocks: what
+/// glue holds beside its [`StreamClocks`].
+///
+/// It is asked by clock. Glue gets a stream's clock from
+/// [`StreamClocks::shared`], so asking by stream is two calls, and the table
+/// still holds no epoch. It does not know which clocks a table registers: glue
+/// that must refuse a clock none of its streams is on asks its table first.
+///
+/// An identity is compared and never ordered. Nothing here says when an epoch
+/// began, and nothing relates two clocks or two epochs. What the frames of an
+/// epoch that ended become is its holder's: this states only which epoch is
+/// current. It reads no clock and allocates nothing; one of capacity 0
+/// refuses every clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClockEpochs<const N: usize> {
+    entries: [Option<(ClockId, EpochId)>; N],
+}
+
+impl<const N: usize> Default for ClockEpochs<N> {
+    fn default() -> ClockEpochs<N> {
+        ClockEpochs::new()
+    }
+}
+
+impl<const N: usize> ClockEpochs<N> {
+    /// No clock in any epoch.
+    pub const fn new() -> ClockEpochs<N> {
+        ClockEpochs { entries: [None; N] }
+    }
+
+    /// States that `clock` is in `epoch`.
+    ///
+    /// `Ok(None)`: the first epoch stated for the clock, or the identity
+    /// already stated. `Ok(Some(ended))`: the epoch this one ends, which the
+    /// clock is no longer in. Refuses a clock that would be one more than the
+    /// capacity ([`ClockError::Full`]), changing nothing.
+    pub fn began(&mut self, clock: ClockId, epoch: EpochId) -> Result<Option<EpochId>, ClockError> {
+        if let Some((_, current)) = self.entries.iter_mut().flatten().find(|(c, _)| *c == clock) {
+            let ended = (*current != epoch).then_some(*current);
+            *current = epoch;
+            return Ok(ended);
+        }
+        let free = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.is_none())
+            .ok_or(ClockError::Full { capacity: N })?;
+        *free = Some((clock, epoch));
+        Ok(None)
+    }
+
+    /// The epoch `clock` is in; `None` before one is stated.
+    pub fn of(&self, clock: ClockId) -> Option<EpochId> {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|(c, _)| *c == clock)
+            .map(|&(_, epoch)| epoch)
     }
 }

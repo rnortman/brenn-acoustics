@@ -63,8 +63,8 @@
 //!
 //! Where each part of an address is held: a stage is handed stream keys and
 //! spans and never an epoch or a clock. Glue holds, in a [`StreamClocks`],
-//! which clock each stream is on, and beside it the identity of the epoch of
-//! each clock whose frames it holds. Glue gives a span its full address, an
+//! which clock each stream is on, and beside it, in a [`ClockEpochs`], the
+//! identity of the epoch of each clock whose frames it holds. Glue gives a span its full address, an
 //! [`Address`], and a message its full address as an [`Addressed`], when it
 //! leaves the memory the indices mean something in: a record, a wire.
 //!
@@ -162,7 +162,9 @@ mod planar;
 #[cfg(test)]
 mod tests;
 
-pub use clock::{Address, Addressed, ClockError, ClockId, ClockSpec, EpochId, StreamClocks};
+pub use clock::{
+    Address, Addressed, ClockEpochs, ClockError, ClockId, ClockSpec, EpochId, StreamClocks,
+};
 pub use cursor::{Cursor, SpanError, check_held, check_room};
 pub use frames::{FrameSink, FrameSource, chunks, write, write_with};
 pub use pieces::Pieces;
