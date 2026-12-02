@@ -8,6 +8,7 @@ tools/. Sources are listed by name; a new source file is added here.
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
 
 SRCS = [
+    "src/activity.rs",
     "src/array.rs",
     "src/beam.rs",
     "src/delay.rs",
@@ -27,6 +28,7 @@ SRCS = [
 # since a counting global allocator needs one; the binaries share
 # NO_ALLOC_SHARED.
 NO_ALLOC = [
+    "activity",
     "beam",
     "doa",
     "kalman",

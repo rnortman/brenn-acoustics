@@ -13,6 +13,9 @@
 //! [`delay`], take signals with no key and no index: two slices handed to one
 //! call are taken as one clock, one epoch, index for index.
 //!
+//! - [`activity`]: whether one channel of a stream holds signal, block by
+//!   block: each block's mean square and whether it is above a floor
+//!   ([`activity::Activity`]), a stage on the stage protocol.
 //! - [`delay`]: the delay between two channels, to a fraction of a frame
 //!   ([`delay::gcc_phat`]), and where the echo of a reference sits in a
 //!   microphone, in whole frames ([`delay::reference_delay`]).
@@ -55,6 +58,7 @@
 //!   interval and reported as messages stamped with the frames each reading
 //!   describes ([`doa::Direction`]), a stage on the stage protocol.
 
+pub mod activity;
 pub mod array;
 pub mod beam;
 pub mod delay;

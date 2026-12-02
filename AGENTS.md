@@ -56,7 +56,7 @@ host, and the gate never will.
   `tests/counting_alloc/mod.rs` and the signals of `tests/signals/mod.rs`, as
   `tests/kalman_no_alloc.rs`; it joins by its name in `NO_ALLOC` in
   `BUILD.bazel`, which declares the binary and names it to the Cargo and
-  format checks. `kalman_echo`,
+  format checks. `activity`, `kalman_echo`,
   `beam` and `doa` are on the protocol; `echo`, `filter` and `delay` are
   still on slice interfaces.
 - Clocks, in the terms of `brenn_stage`'s module documentation (clock,

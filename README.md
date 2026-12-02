@@ -58,6 +58,12 @@ distortion.
 of a frame source, at the source's own scale: a stage without state, read
 over any span the source holds, allocating nothing.
 
+`brenn_acoustics::activity::Activity` says whether one channel of a stream
+holds signal, block by block: each block's mean square and whether it is
+above a floor its caller sets, as a message stamped with the stream and the
+block's span. It joins no blocks into runs, and allocates nothing after
+construction.
+
 A second crate, `brenn_stage`, is the stage protocol: the vocabulary a stage
 of an audio pipeline is written in (a span of frame indices, read and write
 access to a stream's frames in pieces, messages stamped with the stream and
@@ -67,7 +73,7 @@ every stage shares: a cursor that keeps a stage's place in its input, the
 error for a span that does not continue, is not held or has no room, and an
 adapter that hands a source or sink out in short pieces. It has no dependency;
 `brenn_acoustics` depends on it. The Kalman canceller, the beams, the
-selection and the direction estimate are on it. The direction estimate
+selection, the direction estimate and the activity stage are on it. The direction estimate
 reports each reading stamped with the frames it describes, so a caller asks
 for the direction of a span it chooses by running a fresh estimate over that
 span; a beam over a past span is a fresh beam, steered to its angle, run over
