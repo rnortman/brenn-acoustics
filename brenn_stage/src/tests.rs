@@ -1,9 +1,11 @@
+use crate::saved::{Put, Refused, Take};
 use crate::{
     Address, Addressed, ClockEpochs, ClockError, ClockId, ClockSpec, Cursor, EpochId, FrameSink,
     FrameSource, Message, MessageSink, Pieces, Planar, PlanarError, PlanarMut, Span, SpanError,
     StreamClocks, StreamKey, check_held, check_room, chunks, write, write_with,
 };
 use core::num::NonZeroU32;
+use core::time::Duration;
 
 fn span(start: u64, end: u64) -> Span {
     Span::new(start, end).expect("a span in order")
@@ -755,4 +757,303 @@ fn a_capacity_of_zero_refuses_every_clock() {
         Err(ClockError::Full { capacity: 0 })
     );
     assert_eq!(epochs.of(ClockId(0)), None);
+}
+
+#[test]
+fn every_helper_reads_back_what_it_wrote() {
+    let address = Address {
+        stream: StreamKey(9),
+        epoch: EpochId(0xDEAD_BEEF_0123_4567),
+        span: span(40, 1000),
+    };
+    let floats = [0.5f32, -0.0, f32::MIN_POSITIVE, f32::from_bits(0x7FC0_1234)];
+    let mut out = vec![1u8, 2, 3];
+    let mut put = Put::new(&mut out);
+    put.mark(0xA1B2_C3D4);
+    put.u8(200);
+    put.u32(70_000);
+    put.u64(u64::MAX - 1);
+    put.i64(-5);
+    put.usize(12345);
+    put.bool(true);
+    put.bool(false);
+    put.f32(-1.25);
+    put.f64(f64::from_bits(0x7FF8_0000_0000_0007));
+    put.f32s(&floats);
+    put.bytes(b"saved");
+    put.span(span(7, 7));
+    put.stream(StreamKey(3));
+    put.epoch(EpochId(11));
+    put.address(address);
+    put.i16(-32768);
+    put.str("sägen");
+    put.duration(Duration::new(u64::MAX, 999_999_999));
+    put.option(Some(span(2, 5)), |put, span| put.span(span));
+    put.option(None::<u64>, |put, value| put.u64(value));
+    // What the vector already held is kept, in front.
+    assert_eq!(&out[..3], &[1, 2, 3]);
+
+    let mut take = Take::new(&out[3..]);
+    take.mark(0xA1B2_C3D4).unwrap();
+    assert_eq!(take.u8().unwrap(), 200);
+    assert_eq!(take.u32().unwrap(), 70_000);
+    assert_eq!(take.u64().unwrap(), u64::MAX - 1);
+    assert_eq!(take.i64().unwrap(), -5);
+    assert_eq!(take.usize("n").unwrap(), 12345);
+    assert!(take.bool("b").unwrap());
+    assert!(!take.bool("b").unwrap());
+    assert_eq!(take.f32().unwrap(), -1.25);
+    assert_eq!(take.f64().unwrap().to_bits(), 0x7FF8_0000_0000_0007);
+    let read = take.f32s(floats.len()).unwrap();
+    assert_eq!(read.len(), floats.len());
+    let mut copied = [0.0f32; 4];
+    read.copy_to(&mut copied);
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&copied), bits(&floats));
+    assert_eq!(take.bytes().unwrap(), b"saved");
+    assert_eq!(take.span().unwrap(), span(7, 7));
+    assert_eq!(take.stream().unwrap(), StreamKey(3));
+    assert_eq!(take.epoch().unwrap(), EpochId(11));
+    assert_eq!(take.address().unwrap(), address);
+    assert_eq!(take.i16().unwrap(), -32768);
+    assert_eq!(take.str("text").unwrap(), "sägen");
+    assert_eq!(
+        take.duration("d").unwrap(),
+        Duration::new(u64::MAX, 999_999_999)
+    );
+    assert_eq!(take.option("o", Take::span).unwrap(), Some(span(2, 5)));
+    assert_eq!(take.option("o", Take::u64).unwrap(), None);
+    assert_eq!(take.left(), 0);
+    take.finish().unwrap();
+}
+
+#[test]
+fn saved_bytes_that_cannot_be_read_are_refused() {
+    let mut out = Vec::new();
+    let mut put = Put::new(&mut out);
+    put.mark(1);
+    put.u8(2);
+    put.u64(9);
+    put.u64(3);
+
+    let mut take = Take::new(&out);
+    assert_eq!(
+        take.mark(7),
+        Err(Refused::Mark {
+            expected: 7,
+            found: 1
+        })
+    );
+    let mut take = Take::new(&out[4..]);
+    assert_eq!(take.bool("flag"), Err(Refused::Value { what: "flag" }));
+    // A span whose end is before its start is refused and takes nothing.
+    let mut take = Take::new(&out[5..]);
+    assert_eq!(take.span(), Err(Refused::Value { what: "span" }));
+    assert_eq!(take.left(), 16);
+    // A short read takes nothing.
+    let mut take = Take::new(&out[5..]);
+    assert_eq!(
+        take.f32s(5).map(|v| v.len()),
+        Err(Refused::Short {
+            wanted: 20,
+            left: 16
+        })
+    );
+    assert_eq!(
+        take.f32s(usize::MAX).map(|v| v.len()),
+        Err(Refused::Short {
+            wanted: usize::MAX,
+            left: 16
+        })
+    );
+    assert_eq!(take.left(), 16);
+    take.u64().unwrap();
+    assert_eq!(take.finish(), Err(Refused::LeftOver { bytes: 8 }));
+    take.u64().unwrap();
+    assert_eq!(take.u32(), Err(Refused::Short { wanted: 4, left: 0 }));
+    // A count of bytes longer than what is left takes nothing.
+    let mut take = Take::new(&out[5..]);
+    assert_eq!(take.bytes(), Err(Refused::Short { wanted: 9, left: 8 }));
+    assert_eq!(take.left(), 16);
+}
+
+#[test]
+fn text_durations_and_absent_values_that_cannot_be_read_are_refused() {
+    let mut out = Vec::new();
+    let mut put = Put::new(&mut out);
+    put.bytes(&[0xFF, 0xFE]);
+    put.u64(1);
+    put.u32(1_000_000_000);
+    put.u8(2);
+    put.bool(true);
+    put.u64(9);
+    put.u64(3);
+
+    // Bytes that are not UTF-8 are refused as text and take nothing.
+    let mut take = Take::new(&out);
+    assert_eq!(take.str("name"), Err(Refused::Value { what: "name" }));
+    assert_eq!(take.left(), out.len());
+    take.bytes().unwrap();
+    // Nanoseconds of a whole second are refused and take nothing.
+    let left = take.left();
+    assert_eq!(take.duration("wait"), Err(Refused::Value { what: "wait" }));
+    assert_eq!(take.left(), left);
+    take.u64().unwrap();
+    take.u32().unwrap();
+    // A presence byte that is no bool is refused as the value's word.
+    let left = take.left();
+    assert_eq!(
+        take.option("deadline", Take::u64),
+        Err(Refused::Value { what: "deadline" })
+    );
+    assert_eq!(take.left(), left);
+    take.u8().unwrap();
+    // The value's own refusal is the read's, and the flag is not taken.
+    let left = take.left();
+    assert_eq!(
+        take.option("utterance", Take::span),
+        Err(Refused::Value { what: "span" })
+    );
+    assert_eq!(take.left(), left);
+    // A present value that ends early is short, and takes nothing.
+    let mut take = Take::new(&out[out.len() - 17..out.len() - 4]);
+    assert_eq!(
+        take.option("o", Take::span),
+        Err(Refused::Short { wanted: 8, left: 4 })
+    );
+    assert_eq!(take.left(), 13);
+}
+
+#[test]
+fn refusals_say_what_was_refused() {
+    assert_eq!(
+        Refused::Mark {
+            expected: 1,
+            found: 2
+        }
+        .to_string(),
+        "saved bytes marked 0x00000002 where 0x00000001 is read"
+    );
+    assert_eq!(
+        Refused::Short { wanted: 8, left: 3 }.to_string(),
+        "saved bytes end with 3 left where 8 are read"
+    );
+    assert_eq!(
+        Refused::Value { what: "fill" }.to_string(),
+        "the saved fill cannot be this state's"
+    );
+    assert_eq!(
+        Refused::LeftOver { bytes: 4 }.to_string(),
+        "4 saved bytes are left after the state"
+    );
+}
+
+#[test]
+fn a_cursor_is_restored_as_it_was_saved() {
+    let mut anchored = Cursor::new();
+    anchored.advance(span(100, 356));
+    let mut lost = anchored;
+    lost.lost();
+    for cursor in [Cursor::new(), anchored, lost] {
+        let mut out = Vec::new();
+        cursor.save(&mut Put::new(&mut out));
+        let mut restored = Cursor::new();
+        let mut take = Take::new(&out);
+        restored.restore(&mut take).unwrap();
+        take.finish().unwrap();
+        assert_eq!(restored, cursor);
+        let mut again = Vec::new();
+        restored.save(&mut Put::new(&mut again));
+        assert_eq!(again, out);
+    }
+}
+
+#[test]
+fn a_cursor_refuses_bytes_that_are_not_one_and_changes_nothing() {
+    let mut anchored = Cursor::new();
+    anchored.advance(span(0, 10));
+    let mut out = Vec::new();
+    anchored.save(&mut Put::new(&mut out));
+
+    let mut cursor = Cursor::new();
+    cursor.advance(span(5, 6));
+    let before = cursor;
+    let mut bad_anchor = out.clone();
+    *bad_anchor.last_mut().unwrap() = 2;
+    let mut bad_mark = out.clone();
+    bad_mark[0] ^= 1;
+    for bytes in [&out[..out.len() - 1], &bad_anchor[..], &bad_mark[..]] {
+        let mut take = Take::new(bytes);
+        assert!(cursor.restore(&mut take).is_err());
+        assert_eq!(take.left(), bytes.len());
+        assert_eq!(cursor, before);
+    }
+}
+
+#[test]
+fn clock_epochs_are_restored_as_they_were_saved() {
+    let mut epochs = ClockEpochs::<3>::new();
+    epochs.began(ClockId(4), EpochId(40)).unwrap();
+    epochs.began(ClockId(1), EpochId(10)).unwrap();
+    epochs.began(ClockId(4), EpochId(41)).unwrap();
+    let mut out = Vec::new();
+    epochs.save(&mut Put::new(&mut out));
+
+    let mut restored = ClockEpochs::<3>::new();
+    restored.began(ClockId(9), EpochId(90)).unwrap();
+    let mut take = Take::new(&out);
+    restored.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(restored, epochs);
+    assert_eq!(restored.of(ClockId(9)), None);
+    let mut again = Vec::new();
+    restored.save(&mut Put::new(&mut again));
+    assert_eq!(again, out);
+    // It continues as the saved one: a clock's next epoch ends the saved one.
+    assert_eq!(
+        restored.began(ClockId(1), EpochId(11)),
+        Ok(Some(EpochId(10)))
+    );
+}
+
+#[test]
+fn clock_epochs_refuse_more_clocks_than_they_hold_and_a_clock_twice() {
+    let mut three = ClockEpochs::<3>::new();
+    for c in 0..3 {
+        three.began(ClockId(c), EpochId(u64::from(c))).unwrap();
+    }
+    let mut out = Vec::new();
+    three.save(&mut Put::new(&mut out));
+
+    let mut two = ClockEpochs::<2>::new();
+    two.began(ClockId(7), EpochId(70)).unwrap();
+    let before = two.clone();
+    assert_eq!(
+        two.restore(&mut Take::new(&out)),
+        Err(Refused::Value {
+            what: "count of clocks"
+        })
+    );
+    assert_eq!(two, before);
+
+    let mut twice = Vec::new();
+    let mut put = Put::new(&mut twice);
+    put.mark(u32::from_le_bytes(*b"cep1"));
+    put.usize(2);
+    put.u32(5);
+    put.epoch(EpochId(1));
+    put.u32(5);
+    put.epoch(EpochId(2));
+    assert_eq!(
+        two.restore(&mut Take::new(&twice)),
+        Err(Refused::Value {
+            what: "clock stated twice"
+        })
+    );
+    assert_eq!(two, before);
+    assert!(matches!(
+        two.restore(&mut Take::new(&twice[..twice.len() - 1])),
+        Err(Refused::Short { .. })
+    ));
+    assert_eq!(two, before);
 }

@@ -1,6 +1,7 @@
 //! A stage's place in its input, and the refusals every stage makes of a span
 //! before it changes anything.
 
+use crate::saved::{Put, Refused, Take};
 use crate::{FrameSink, FrameSource, Span};
 use core::fmt;
 
@@ -110,7 +111,37 @@ impl Cursor {
     pub fn end(&self) -> u64 {
         self.end
     }
+
+    /// Saves the cursor after its mark: its end and whether it is anchored,
+    /// as [`saved`](crate::saved) states.
+    ///
+    /// The end is an index of the stream the cursor was fed, in the epoch it
+    /// was counting in; the bytes name neither.
+    pub fn save(&self, put: &mut Put<'_>) {
+        put.mark(CURSOR_MARK);
+        put.u64(self.end);
+        put.bool(self.anchored);
+    }
+
+    /// Restores a cursor [`Cursor::save`] saved. Refuses another mark, bytes
+    /// that end early and an anchor byte other than 0 or 1, changing nothing.
+    ///
+    /// Restored anchored, the cursor accepts next only a span from its end:
+    /// its owner hands it the same stream in the same epoch from there, or
+    /// calls [`Cursor::lost`] first.
+    pub fn restore(&mut self, take: &mut Take<'_>) -> Result<(), Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(CURSOR_MARK)?;
+        let end = ahead.u64()?;
+        let anchored = ahead.bool("anchor")?;
+        *take = ahead;
+        *self = Cursor { end, anchored };
+        Ok(())
+    }
 }
+
+/// [`Cursor`]'s mark in saved bytes.
+const CURSOR_MARK: u32 = u32::from_le_bytes(*b"cur1");
 
 /// Refuses `span` with [`SpanError::NotHeld`] when `source` does not hold it.
 ///

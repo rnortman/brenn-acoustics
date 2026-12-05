@@ -145,6 +145,18 @@
 //! form: the constrained part of the weights, so that setting what was read
 //! is a start from the same filter, not a bit-identical resume.
 //!
+//! **Saved state.** [`KalmanCanceller::save`] writes the canceller to bytes
+//! and [`KalmanCanceller::restore`] reads them into a canceller built from
+//! the same configuration: `W`, `Q`, `Psi`, the reference history, the
+//! rotation and the block being filled, so that the restored canceller
+//! writes and says what the saved one would have, to the bit. That is the
+//! bit-identical resume a filter read and set is not. A filter set from what
+//! was read keeps only the constrained part of `W` and none of `Q`, `Psi` or
+//! the history. About 95 KiB at four microphones and eight partitions,
+//! almost all of it `W`. The saved cursor is of the microphones' clock in
+//! the epoch they were counting in; whoever restores hands both inputs on
+//! from there.
+//!
 //! **Delay.** The filter covers echoes delayed 0 to `partitions * BLOCK`
 //! frames behind the reference. An echo that lags further is brought in by
 //! delaying the reference by what [`crate::delay::reference_delay`]
@@ -176,11 +188,15 @@
 
 use crate::fft::{Complex, Fft};
 use crate::stage_io::{all_finite, copy_from};
+use brenn_stage::saved::{F32s, Put, Refused, Take};
 use brenn_stage::{
     Cursor, FrameSink, FrameSource, Message, MessageSink, Span, SpanError, Timing, check_held,
     check_room, write,
 };
 use std::fmt;
+
+/// [`KalmanCanceller`]'s mark in saved bytes.
+const MARK: u32 = u32::from_le_bytes(*b"kal1");
 
 /// The block the filter works on, in frames of the clock the reference and
 /// the microphones share.
@@ -643,6 +659,101 @@ impl KalmanCanceller {
         Ok(())
     }
 
+    /// Saves the canceller, as `brenn_stage::saved` states: the counts of
+    /// microphones and partitions it was built with, the frames of the block
+    /// being filled (the reference's and each microphone's, below the fill),
+    /// the previous block's reference, the cursor, the rotation, the
+    /// reference spectra and the newest's slot, `W`, `Q` and `Psi`. The
+    /// configuration's drift and the scratch the block step recomputes are
+    /// not saved. Allocates nothing where `put`'s vector has room.
+    ///
+    /// The cursor's end is an index of the microphones' clock in the epoch
+    /// they were counting in; the bytes name no stream and no epoch.
+    pub fn save(&self, put: &mut Put<'_>) {
+        let (mics, partitions, fill) = (self.config.mics, self.config.partitions, self.fill);
+        put.mark(MARK);
+        put.usize(mics);
+        put.usize(partitions);
+        put.usize(fill);
+        self.cursor.save(put);
+        put.u64(self.block);
+        put.usize(self.newest);
+        put.f32s(&self.reference_line[..fill]);
+        for c in 0..mics {
+            put.f32s(&self.mic_lines[c * BLOCK..c * BLOCK + fill]);
+        }
+        put.f32s(&self.previous_reference);
+        put_complex(put, &self.spectra);
+        put_complex(put, &self.weights);
+        put.f32s(&self.variance);
+        put.f32s(&self.error_power);
+    }
+
+    /// Restores a canceller [`KalmanCanceller::save`] saved into this one,
+    /// built from the same configuration, which then continues exactly as
+    /// the saved one would: the same frames written and the same
+    /// observations, to the bit. This is the bit-identical resume that
+    /// [`KalmanCanceller::read_filter`] and [`KalmanCanceller::set_filter`]
+    /// are not. Refuses, changing nothing: another mark, bytes that end
+    /// early, another count of microphones or partitions, a fill of a whole
+    /// block or more, and a newest slot not below the partitions. Allocates
+    /// nothing.
+    ///
+    /// The reference and the microphones handed next continue the saved
+    /// streams on their shared clock in the saved epoch, from where the
+    /// saved canceller stood, or [`KalmanCanceller::lost`] is called first.
+    pub fn restore(&mut self, take: &mut Take<'_>) -> Result<(), Refused> {
+        let (mics, partitions) = (self.config.mics, self.config.partitions);
+        let mut ahead = take.clone();
+        ahead.mark(MARK)?;
+        if ahead.usize("count of microphones")? != mics {
+            return Err(Refused::Value {
+                what: "count of microphones",
+            });
+        }
+        if ahead.usize("count of partitions")? != partitions {
+            return Err(Refused::Value {
+                what: "count of partitions",
+            });
+        }
+        let fill = ahead.usize("fill")?;
+        if fill >= BLOCK {
+            return Err(Refused::Value { what: "fill" });
+        }
+        let mut cursor = Cursor::new();
+        cursor.restore(&mut ahead)?;
+        let block = ahead.u64()?;
+        let newest = ahead.usize("newest spectrum")?;
+        if newest >= partitions {
+            return Err(Refused::Value {
+                what: "newest spectrum",
+            });
+        }
+        let reference_line = ahead.f32s(fill)?;
+        let mic_lines = ahead.f32s(mics * fill)?;
+        let previous_reference = ahead.f32s(BLOCK)?;
+        let spectra = ahead.f32s(2 * self.spectra.len())?;
+        let weights = ahead.f32s(2 * self.weights.len())?;
+        let variance = ahead.f32s(self.variance.len())?;
+        let error_power = ahead.f32s(BINS)?;
+        *take = ahead;
+
+        self.fill = fill;
+        self.cursor = cursor;
+        self.block = block;
+        self.newest = newest;
+        reference_line.copy_to(&mut self.reference_line[..fill]);
+        for (c, value) in mic_lines.iter().enumerate() {
+            self.mic_lines[(c / fill) * BLOCK + c % fill] = value;
+        }
+        previous_reference.copy_to(&mut self.previous_reference);
+        copy_complex(&spectra, &mut self.spectra);
+        copy_complex(&weights, &mut self.weights);
+        variance.copy_to(&mut self.variance);
+        error_power.copy_to(&mut self.error_power);
+        Ok(())
+    }
+
     /// The block step, on full lines: leaves each microphone's output in its
     /// line and returns whether the block was held.
     fn complete_block(&mut self) -> bool {
@@ -823,6 +934,24 @@ impl KalmanCanceller {
                 variance[b] = a2 * (factor * q) + complement * weights[b].norm_sqr();
             }
         }
+    }
+}
+
+/// Writes `values` as their real and imaginary parts in turn.
+fn put_complex(put: &mut Put<'_>, values: &[Complex]) {
+    for value in values {
+        put.f32(value.re);
+        put.f32(value.im);
+    }
+}
+
+/// Copies values [`put_complex`] wrote into `to`, as long as they are.
+fn copy_complex(from: &F32s<'_>, to: &mut [Complex]) {
+    let mut parts = from.iter();
+    for value in to {
+        let re = parts.next().expect("a real part for each value");
+        let im = parts.next().expect("an imaginary part for each value");
+        *value = Complex::new(re, im);
     }
 }
 
@@ -1711,6 +1840,98 @@ mod tests {
         assert!(canceller.fill > 0);
         let mut control = canceller.clone();
         assert_runs_alike(&mut canceller, &mut control);
+    }
+
+    fn saved(canceller: &KalmanCanceller) -> Vec<u8> {
+        let mut out = Vec::new();
+        canceller.save(&mut Put::new(&mut out));
+        out
+    }
+
+    #[test]
+    fn a_restored_canceller_continues_as_the_saved_one() {
+        let mut canceller = running();
+        // Adapted, and with a partial block held.
+        assert!(canceller.fill > 0);
+        assert!(canceller.weights.iter().any(|w| *w != Complex::ZERO));
+        let bytes = saved(&canceller);
+        let mut restored = KalmanCanceller::new(config(2)).unwrap();
+        let mut take = Take::new(&bytes);
+        restored.restore(&mut take).unwrap();
+        take.finish().unwrap();
+        assert_eq!(saved(&restored), bytes);
+        assert_runs_alike(&mut restored, &mut canceller);
+    }
+
+    #[test]
+    fn bytes_of_another_canceller_are_refused_and_change_nothing() {
+        let bytes = saved(&running());
+        let three = saved(&KalmanCanceller::new(config(3)).unwrap());
+        let other_partitions = saved(
+            &KalmanCanceller::new(KalmanConfig {
+                partitions: config(2).partitions + 1,
+                ..config(2)
+            })
+            .unwrap(),
+        );
+        let mut wrong_mark = bytes.clone();
+        wrong_mark[0] ^= 1;
+        // The fill is the `u64` after the mark and the two counts; the newest
+        // slot follows the cursor (mark, end, anchor) and the block count.
+        let patched = |at: usize, value: usize| {
+            let mut patched = bytes.clone();
+            patched[at..at + 8].copy_from_slice(&(value as u64).to_le_bytes());
+            patched
+        };
+        let whole_block = patched(20, BLOCK);
+        let newest_past = patched(49, PARTITIONS);
+        let cases: [(&[u8], Refused); 7] = [
+            (
+                &three,
+                Refused::Value {
+                    what: "count of microphones",
+                },
+            ),
+            (
+                &other_partitions,
+                Refused::Value {
+                    what: "count of partitions",
+                },
+            ),
+            (
+                &wrong_mark,
+                Refused::Mark {
+                    expected: MARK,
+                    found: MARK ^ 1,
+                },
+            ),
+            (
+                &bytes[..bytes.len() - 1],
+                Refused::Short {
+                    wanted: 1028,
+                    left: 1027,
+                },
+            ),
+            // Cut inside the cursor, before its anchor.
+            (&bytes[..40], Refused::Short { wanted: 1, left: 0 }),
+            (&whole_block, Refused::Value { what: "fill" }),
+            (
+                &newest_past,
+                Refused::Value {
+                    what: "newest spectrum",
+                },
+            ),
+        ];
+        for (offered, refused) in cases {
+            let mut canceller = running();
+            let control = canceller.clone();
+            let before = saved(&canceller);
+            let mut take = Take::new(offered);
+            assert_eq!(canceller.restore(&mut take), Err(refused));
+            assert_eq!(take.left(), offered.len());
+            assert_eq!(saved(&canceller), before);
+            assert_runs_alike(&mut canceller, &mut control.clone());
+        }
     }
 
     #[test]

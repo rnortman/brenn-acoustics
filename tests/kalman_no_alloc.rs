@@ -1,14 +1,16 @@
 //! The Kalman canceller allocates nothing per call: after set-up, `process`
 //! over more than two hundred blocks of a four-microphone, sixteen-partition
 //! canceller, in spans that are not multiples of a block, through sources and
-//! a sink that hand out pieces of a few frames, then `lost`, `set_filter` and
-//! `read_filter`, are counted by a global allocator that counts this thread's
+//! a sink that hand out pieces of a few frames, then a save into a vector
+//! with room and a restore from it, `lost`, `set_filter` and `read_filter`,
+//! are counted by a global allocator that counts this thread's
 //! allocations.
 
 mod counting_alloc;
 mod signals;
 
 use brenn_acoustics::kalman_echo::{BLOCK, KalmanCanceller, KalmanConfig, Observation};
+use brenn_stage::saved::{Put, Take};
 use brenn_stage::{Message, Pieces, Planar, PlanarMut, Span, StreamKey};
 use signals::noise;
 
@@ -59,6 +61,7 @@ fn processing_and_every_other_call_allocate_nothing() {
     let mut sink = Pieces::new(PlanarMut::new(0, &mut out_views).unwrap(), PIECE);
     let mut messages = 0usize;
     let mut written = 0u64;
+    let mut saved = Vec::with_capacity(256 * 1024);
 
     let (lost, allocations) = counting_alloc::allocations(|| {
         let mut start = 0;
@@ -77,6 +80,9 @@ fn processing_and_every_other_call_allocate_nothing() {
                 .len();
             start = end;
         }
+        // Saved with a partial block held, and restored over itself.
+        canceller.save(&mut Put::new(&mut saved));
+        canceller.restore(&mut Take::new(&saved)).unwrap();
         let lost = canceller.lost(&mut sink).unwrap();
         canceller.set_filter(&filter_views, 1e-3).unwrap();
         canceller.read_filter(MICS - 1, &mut read).unwrap();

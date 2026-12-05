@@ -71,7 +71,12 @@ span they describe, and a stage's delay and look-back) and the conventions a
 stage follows, so that thin glue can call any stage. It also carries what
 every stage shares: a cursor that keeps a stage's place in its input, the
 error for a span that does not continue, is not held or has no room, and an
-adapter that hands a source or sink out in short pieces. It has no dependency;
+adapter that hands a source or sink out in short pieces. Its `saved` module
+states how a stage's state is saved to bytes and restored into a state built
+from the same configuration, which then continues exactly as the saved one
+would, and gives the helpers that write and read the bytes; the activity
+stage, the Kalman canceller and the fixed beams implement it, as do the
+cursor and the table of epochs. It has no dependency;
 `brenn_acoustics` depends on it. The Kalman canceller, the beams, the
 selection, the direction estimate and the activity stage are on it. The direction estimate
 reports each reading stamped with the frames it describes, so a caller asks

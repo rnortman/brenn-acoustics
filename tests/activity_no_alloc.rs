@@ -1,13 +1,15 @@
 //! The activity stage allocates nothing per call: after set-up, `process`
 //! over spans that are not multiples of the block, through a source that
 //! hands out pieces of a few frames, with many blocks emitted, then `lost`
-//! with a block filling and more spans, are counted by a global allocator
-//! that counts this thread's allocations.
+//! with a block filling and more spans, and a save into a vector with room
+//! and a restore from it, are counted by a global allocator that counts this
+//! thread's allocations.
 
 mod counting_alloc;
 mod signals;
 
 use brenn_acoustics::activity::{Activity, ActivityConfig, Block};
+use brenn_stage::saved::{Put, Take};
 use brenn_stage::{Message, Pieces, Planar, Span, StreamKey};
 use signals::noise;
 
@@ -39,6 +41,7 @@ fn processing_and_lost_allocate_nothing() {
     let source = Pieces::new(Planar::new(StreamKey(1), 0, &views).unwrap(), PIECE);
     let mut blocks = 0usize;
     let mut active = 0usize;
+    let mut saved = Vec::with_capacity(1024);
 
     let ((), allocations) = counting_alloc::allocations(|| {
         let mut count = |message: Message<Block>| {
@@ -53,6 +56,10 @@ fn processing_and_lost_allocate_nothing() {
                 activity.process(&source, span, &mut count).unwrap();
                 start = end;
             }
+            // Saved with a block filling, and restored over itself.
+            saved.clear();
+            activity.save(&mut Put::new(&mut saved));
+            activity.restore(&mut Take::new(&saved)).unwrap();
             activity.lost(&mut count);
         }
     });

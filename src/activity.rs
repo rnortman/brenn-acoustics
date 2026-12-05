@@ -17,10 +17,22 @@
 //! only at its nominal rate, which the stage does not read. A block is a
 //! function of its frames alone. A break, a loss of known length or a new
 //! epoch is told through [`Activity::lost`], and no message covers one.
+//!
+//! **Saved state.** [`Activity::save`] writes the state to bytes and
+//! [`Activity::restore`] reads them into a state built from the same
+//! configuration, which then emits what the saved one would have, to the
+//! bit: the block being filled is saved with its first frame, its frames
+//! consumed and their sum. The saved indices are of the stream last
+//! consumed, in its epoch then; whoever restores hands it that stream on
+//! from there.
 
+use brenn_stage::saved::{Put, Refused, Take};
 use brenn_stage::{Cursor, FrameSource, Message, MessageSink, Span, SpanError, StreamKey, Timing};
 use brenn_stage::{check_held, chunks};
 use std::fmt;
+
+/// [`Activity`]'s mark in saved bytes.
+const MARK: u32 = u32::from_le_bytes(*b"act1");
 
 /// How [`Activity`] reads its channel. There is no default.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -222,6 +234,60 @@ impl Activity {
             self.emit(messages);
         }
         self.cursor.lost();
+    }
+
+    /// Saves the state, as `brenn_stage::saved` states: the cursor, the
+    /// stream last consumed, the block being filled's first frame, its
+    /// frames consumed and their sum of squares. The configuration is not
+    /// saved. Allocates nothing where `put`'s vector has room.
+    ///
+    /// The cursor's end and the block's first frame are indices of the
+    /// stream last consumed, in the epoch it was counting in; the bytes name
+    /// the stream and no epoch.
+    pub fn save(&self, put: &mut Put<'_>) {
+        put.mark(MARK);
+        self.cursor.save(put);
+        put.stream(self.stream);
+        put.u64(self.start);
+        put.usize(self.filled);
+        put.f64(self.sum);
+    }
+
+    /// Restores a state [`Activity::save`] saved into this one, built from
+    /// the configuration the saved one was. It then continues as the saved
+    /// one would. Refuses, changing nothing: another mark, bytes that end
+    /// early, a block filled to the configured length or beyond, and a sum
+    /// that is negative or not finite. Allocates nothing.
+    ///
+    /// The frames handed next continue the saved stream in the saved epoch
+    /// from where the saved state stood, or [`Activity::lost`] is called
+    /// first: that is the caller's to hold, as across any two calls.
+    pub fn restore(&mut self, take: &mut Take<'_>) -> Result<(), Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(MARK)?;
+        let mut cursor = Cursor::new();
+        cursor.restore(&mut ahead)?;
+        let stream = ahead.stream()?;
+        let start = ahead.u64()?;
+        let filled = ahead.usize("block filled")?;
+        let sum = ahead.f64()?;
+        if filled >= self.config.block {
+            return Err(Refused::Value {
+                what: "block filled",
+            });
+        }
+        if !(sum.is_finite() && sum >= 0.0) {
+            return Err(Refused::Value {
+                what: "sum of squares",
+            });
+        }
+        *take = ahead;
+        self.cursor = cursor;
+        self.stream = stream;
+        self.start = start;
+        self.filled = filled;
+        self.sum = sum;
+        Ok(())
     }
 
     /// Emits the block being filled, over the `filled` frames from `start`,
@@ -597,6 +663,110 @@ mod tests {
         copy.lost(&mut |m| b.push(m));
         assert_eq!(a, b);
         assert!(!a.is_empty());
+    }
+
+    fn saved(stage: &Activity) -> Vec<u8> {
+        let mut out = Vec::new();
+        stage.save(&mut Put::new(&mut out));
+        out
+    }
+
+    #[test]
+    fn a_restored_state_continues_as_the_saved_one() {
+        let x = noise(900, 0.2, 12);
+        let channels: [&[f32]; 1] = [&x];
+        let source = Planar::new(StreamKey(4), 0, &channels).unwrap();
+        let mut stage = activity(0, 64, 0.002);
+        // Inside a block: 300 is 44 frames into the fifth.
+        run(&mut stage, &source, 0, &[300]);
+        let bytes = saved(&stage);
+        let mut restored = activity(0, 64, 0.002);
+        let mut take = Take::new(&bytes);
+        restored.restore(&mut take).unwrap();
+        take.finish().unwrap();
+        assert_eq!(saved(&restored), bytes);
+
+        let mut a = run(&mut stage, &source, 300, &[200, 150]);
+        let mut b = run(&mut restored, &source, 300, &[13, 337]);
+        stage.lost(&mut |m| a.push(m));
+        restored.lost(&mut |m| b.push(m));
+        assert_eq!(a, b);
+        assert_eq!(a[0].span, span(256, 320));
+        // To the bit.
+        let bits = |said: &[Message<Block>]| {
+            said.iter()
+                .map(|m| m.body.mean_square.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bits(&a), bits(&b));
+    }
+
+    #[test]
+    fn bytes_that_cannot_be_a_state_are_refused_and_change_nothing() {
+        let x = noise(400, 0.2, 13);
+        let channels: [&[f32]; 1] = [&x];
+        let source = Planar::new(StreamKey(4), 0, &channels).unwrap();
+        let mut wide = activity(0, 64, 0.0);
+        run(&mut wide, &source, 0, &[100]);
+        let bytes = saved(&wide);
+
+        // A state of blocks of 32 cannot be filling a block at 36 frames.
+        let mut stage = activity(0, 32, 0.0);
+        run(&mut stage, &source, 0, &[40]);
+        let before = saved(&stage);
+        let mut wrong_mark = bytes.clone();
+        wrong_mark[0] ^= 1;
+        let mut negative = bytes.clone();
+        let at = negative.len() - 8;
+        negative[at..].copy_from_slice(&(-1.0f64).to_le_bytes());
+        let cases: [(&[u8], Refused); 4] = [
+            (
+                &bytes,
+                Refused::Value {
+                    what: "block filled",
+                },
+            ),
+            (
+                &wrong_mark,
+                Refused::Mark {
+                    expected: MARK,
+                    found: MARK ^ 1,
+                },
+            ),
+            (
+                &bytes[..bytes.len() - 1],
+                Refused::Short { wanted: 8, left: 7 },
+            ),
+            (
+                &negative,
+                Refused::Value {
+                    what: "sum of squares",
+                },
+            ),
+        ];
+        for (offered, refused) in cases {
+            let mut wider = activity(0, 64, 0.0);
+            run(&mut wider, &source, 0, &[40]);
+            let target = if refused
+                == (Refused::Value {
+                    what: "block filled",
+                }) {
+                &mut stage
+            } else {
+                &mut wider
+            };
+            let was = saved(target);
+            let mut take = Take::new(offered);
+            assert_eq!(target.restore(&mut take), Err(refused));
+            assert_eq!(take.left(), offered.len());
+            assert_eq!(saved(target), was);
+        }
+        assert_eq!(saved(&stage), before);
+        // And the state refused continues as if not asked.
+        let mut clean = activity(0, 32, 0.0);
+        let want = run(&mut clean, &source, 0, &[40, 60]);
+        let got: Vec<_> = run(&mut stage, &source, 40, &[60]);
+        assert_eq!(got, want[1..]);
     }
 
     #[test]

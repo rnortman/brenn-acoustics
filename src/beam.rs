@@ -19,10 +19,19 @@
 //! alike, and takes no index. [`Selector`] takes no frames, only readings
 //! stamped with a stream and a span, and assumes every reading between two of
 //! its `lost` calls is of one stream in one epoch.
+//!
+//! **Saved state.** [`FixedBeams::save`] writes its state to bytes and
+//! [`FixedBeams::restore`] reads them into a state built over the same
+//! array: the angles, the microphones' history and the frames waiting, the
+//! filters being steered again from the angles, so that the restored state
+//! writes what the saved one would have, to the bit. The saved cursor is of
+//! the microphones' clock in the epoch they were counting in; whoever
+//! restores hands them on from there.
 
 use crate::array::LineArray;
 use crate::doa::Reading;
 use crate::stage_io::{all_finite, copy_from};
+use brenn_stage::saved::{Put, Refused, Take};
 use brenn_stage::{
     Cursor, FrameSink, FrameSource, Message, MessageSink, Span, SpanError, Timing, check_held,
     check_room, write_with,
@@ -287,7 +296,89 @@ impl FixedBeams {
             .flush(|bank, steps, first| write_beams(bank, out, steps, first));
         Ok(written)
     }
+
+    /// Saves the state, as `brenn_stage::saved` states: the counts of beams
+    /// and microphones and the lag it was built with, each beam's angle,
+    /// each microphone's last `2 * lag` frames consumed, the frames waiting
+    /// and the cursor. The filters are not saved: they are steered again
+    /// from the angles. Allocates nothing where `put`'s vector has room.
+    ///
+    /// The cursor's end is an index of the microphones' clock in the epoch
+    /// they were counting in; the bytes name no stream and no epoch.
+    pub fn save(&self, put: &mut Put<'_>) {
+        let bank = &self.bank;
+        let (history, width) = (2 * bank.lag, bank.width());
+        put.mark(FIXED_BEAMS_MARK);
+        put.usize(bank.beams);
+        put.usize(bank.mics);
+        put.usize(bank.lag);
+        put.f32s(&self.angles);
+        for m in 0..bank.mics {
+            put.f32s(&bank.lines[m * width..m * width + history]);
+        }
+        put.usize(bank.waiting);
+        bank.cursor.save(put);
+    }
+
+    /// Restores a state [`FixedBeams::save`] saved into this one, built over
+    /// the same array, which then continues exactly as the saved one would:
+    /// each beam steered to its saved angle, and the same frames written.
+    /// Refuses, changing nothing: another mark, bytes that end early,
+    /// another count of beams or microphones, another lag, an angle not
+    /// finite or outside `[0, pi]`, and more frames waiting than the lag.
+    /// Allocates nothing.
+    ///
+    /// The microphones handed next continue the saved stream in the saved
+    /// epoch from where the saved state stood, or [`FixedBeams::lost`] is
+    /// called first.
+    pub fn restore(&mut self, take: &mut Take<'_>) -> Result<(), Refused> {
+        let (beams, mics, lag) = (self.bank.beams, self.bank.mics, self.bank.lag);
+        let mut ahead = take.clone();
+        ahead.mark(FIXED_BEAMS_MARK)?;
+        if ahead.usize("count of beams")? != beams {
+            return Err(Refused::Value {
+                what: "count of beams",
+            });
+        }
+        if ahead.usize("count of microphones")? != mics {
+            return Err(Refused::Value {
+                what: "count of microphones",
+            });
+        }
+        if ahead.usize("lag")? != lag {
+            return Err(Refused::Value { what: "lag" });
+        }
+        let angles = ahead.f32s(beams)?;
+        if !angles.iter().all(angle_in_range) {
+            return Err(Refused::Value { what: "angle" });
+        }
+        let lines = ahead.f32s(mics * 2 * lag)?;
+        let waiting = ahead.usize("frames waiting")?;
+        if waiting > lag {
+            return Err(Refused::Value {
+                what: "frames waiting",
+            });
+        }
+        let mut cursor = Cursor::new();
+        cursor.restore(&mut ahead)?;
+        *take = ahead;
+
+        angles.copy_to(&mut self.angles);
+        for (b, angle) in angles.iter().enumerate() {
+            self.bank.steer(b, angle);
+        }
+        let (history, width) = (2 * lag, self.bank.width());
+        for (i, value) in lines.iter().enumerate() {
+            self.bank.lines[(i / history) * width + i % history] = value;
+        }
+        self.bank.waiting = waiting;
+        self.bank.cursor = cursor;
+        Ok(())
+    }
 }
+
+/// [`FixedBeams`]' mark in saved bytes.
+const FIXED_BEAMS_MARK: u32 = u32::from_le_bytes(*b"fxb1");
 
 /// Writes every beam of `bank` at the history positions `steps` into `out`,
 /// from frame `first` on.
@@ -1365,6 +1456,120 @@ mod tests {
         assert_eq!(bits(&first[1]), bits(&old[1][..1481]));
         assert_eq!(bits(&second[0]), bits(&old[0][1481..]));
         assert_eq!(bits(&second[1]), bits(&new[1][1481..]));
+    }
+
+    fn saved(beams: &FixedBeams) -> Vec<u8> {
+        let mut out = Vec::new();
+        beams.save(&mut Put::new(&mut out));
+        out
+    }
+
+    /// Fixed beams part way through [`retained`], with frames waiting and
+    /// beam 1 steered away from where it was built.
+    fn running_beams() -> FixedBeams {
+        let mut beams = FixedBeams::new(test_array(), &degrees(&[30.0, 90.0])).unwrap();
+        run(&mut beams, &retained(), (0, 1500), 250, 7);
+        beams.set_angle(1, 150.0 * DEGREE).unwrap();
+        beams
+    }
+
+    /// Asserts that `beams` and `control` write the same bits over the rest
+    /// of [`retained`] from frame 1500 and at `lost`.
+    fn assert_beams_alike(beams: &mut FixedBeams, control: &mut FixedBeams) {
+        let mics = retained();
+        let (at, got) = run(beams, &mics, (1500, 4096), 333, 11);
+        let (want_at, want) = run(control, &mics, (1500, 4096), 4096, u64::MAX);
+        assert_eq!(at, want_at);
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(bits(g), bits(w));
+        }
+        let tail = |b: &mut FixedBeams| {
+            let mut out = vec![vec![0.0f32; 4096]; 2];
+            let mut slices: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
+            let span = b
+                .lost(&mut PlanarMut::new(0, &mut slices).unwrap())
+                .unwrap();
+            assert!(!span.is_empty());
+            out
+        };
+        let (got, want) = (tail(beams), tail(control));
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(bits(g), bits(w));
+        }
+    }
+
+    #[test]
+    fn restored_beams_continue_as_the_saved_ones() {
+        let mut beams = running_beams();
+        let bytes = saved(&beams);
+        // Built at the first angles; the saved ones are steered on restore.
+        let mut restored = FixedBeams::new(test_array(), &degrees(&[30.0, 90.0])).unwrap();
+        let mut take = Take::new(&bytes);
+        restored.restore(&mut take).unwrap();
+        take.finish().unwrap();
+        assert_eq!(restored.angles(), beams.angles());
+        assert_eq!(saved(&restored), bytes);
+        assert_beams_alike(&mut restored, &mut beams);
+    }
+
+    #[test]
+    fn bytes_of_other_beams_are_refused_and_change_nothing() {
+        let bytes = saved(&running_beams());
+        let three = saved(&FixedBeams::new(test_array(), &degrees(&[30.0, 90.0, 150.0])).unwrap());
+        let five = saved(&FixedBeams::new(LineArray::new(5, 1.54).unwrap(), &[1.0, 2.0]).unwrap());
+        let wider = saved(&FixedBeams::new(LineArray::new(4, 3.0).unwrap(), &[1.0, 2.0]).unwrap());
+        let mut wrong_angle = bytes.clone();
+        wrong_angle[28..32].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+        let mut wrong_mark = bytes.clone();
+        wrong_mark[0] ^= 1;
+        // The count waiting is the `u64` before the cursor (mark, end, anchor).
+        let mut past_lag = bytes.clone();
+        let waiting = bytes.len() - 21;
+        let lag = running_beams().bank.lag as u64;
+        past_lag[waiting..waiting + 8].copy_from_slice(&(lag + 1).to_le_bytes());
+        let cases: [(&[u8], Refused); 7] = [
+            (
+                &three,
+                Refused::Value {
+                    what: "count of beams",
+                },
+            ),
+            (
+                &five,
+                Refused::Value {
+                    what: "count of microphones",
+                },
+            ),
+            (&wider, Refused::Value { what: "lag" }),
+            (&wrong_angle, Refused::Value { what: "angle" }),
+            (
+                &past_lag,
+                Refused::Value {
+                    what: "frames waiting",
+                },
+            ),
+            (
+                &wrong_mark,
+                Refused::Mark {
+                    expected: FIXED_BEAMS_MARK,
+                    found: FIXED_BEAMS_MARK ^ 1,
+                },
+            ),
+            (
+                &bytes[..bytes.len() - 1],
+                Refused::Short { wanted: 1, left: 0 },
+            ),
+        ];
+        for (offered, refused) in cases {
+            let mut beams = running_beams();
+            let control = beams.clone();
+            let before = saved(&beams);
+            let mut take = Take::new(offered);
+            assert_eq!(beams.restore(&mut take), Err(refused));
+            assert_eq!(take.left(), offered.len());
+            assert_eq!(saved(&beams), before);
+            assert_beams_alike(&mut beams, &mut control.clone());
+        }
     }
 
     #[test]

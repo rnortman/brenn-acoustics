@@ -1,6 +1,7 @@
 //! The beam stages allocate nothing per call: after set-up, the fixed beams
 //! over spans of uneven length through a source and a sink that hand out
-//! pieces of a few frames, an angle set mid-stream and `lost`; the selected
+//! pieces of a few frames, an angle set mid-stream, a save into a vector with
+//! room and a restore from it, and `lost`; the selected
 //! beam across a move and its fade, and `lost`; and the selector through a
 //! move and `lost`, are counted by a global allocator that counts this
 //! thread's allocations.
@@ -11,6 +12,7 @@ mod signals;
 use brenn_acoustics::array::LineArray;
 use brenn_acoustics::beam::{FixedBeams, SelectedBeam, Selection, Selector};
 use brenn_acoustics::doa::Reading;
+use brenn_stage::saved::{Put, Take};
 use brenn_stage::{Message, Pieces, Planar, PlanarMut, Span, StreamKey};
 use signals::noise;
 
@@ -59,12 +61,16 @@ fn the_fixed_beams_allocate_nothing() {
     let mut slices: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
     let mut sink = Pieces::new(PlanarMut::new(0, &mut slices).unwrap(), PIECE);
     let mut written = 0u64;
+    let mut saved = Vec::with_capacity(4096);
 
     let ((), allocations) = counting_alloc::allocations(|| {
         in_spans(0, LOST_AT, |span| {
             written += beams.process(&source, span, &mut sink).unwrap().len();
         });
         beams.set_angle(1, 2.0).unwrap();
+        // Saved with frames waiting, and restored over itself.
+        beams.save(&mut Put::new(&mut saved));
+        beams.restore(&mut Take::new(&saved)).unwrap();
         written += beams.lost(&mut sink).unwrap().len();
         in_spans(LOST_AT, LEN, |span| {
             written += beams.process(&source, span, &mut sink).unwrap().len();

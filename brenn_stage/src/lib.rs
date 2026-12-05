@@ -27,6 +27,8 @@
 //! - [`Message`]: what a stage says, stamped with the stream and span it is
 //!   about, and [`MessageSink`], where a stage says it.
 //! - [`Timing`]: a stage's delay and look-back, in frames.
+//! - [`saved`]: the rules by which a state is saved to bytes and restored,
+//!   and [`saved::Put`] and [`saved::Take`], which write and read them.
 //!
 //! There is no stage trait, no registry, no scheduler, no transport and no
 //! sample type: the crate is a vocabulary, and nothing in it calls a stage.
@@ -83,7 +85,10 @@
 //! 3. A stage's state is a value its caller owns: created fresh, passed in on
 //!    every call, `Clone`, and a clone is a snapshot that continues exactly as
 //!    the original would. A resource such as a model session is passed
-//!    separately and is not state.
+//!    separately and is not state. A state may also be saved to bytes and
+//!    restored from them into a state built from the same configuration,
+//!    which then continues exactly as the saved one would: an option a state
+//!    type implements where it makes sense, by the rules of [`saved`].
 //! 4. Everything that is not bulk data is a [`Message`], stamped with the
 //!    stream and span it describes. A message never carries bulk data; it
 //!    names a stream and a span. A stage that must run without allocating
@@ -147,10 +152,6 @@
 //! the stages in a fixed order and routes their messages. It holds no
 //! decision: a decision is a stage's.
 
-// TODO(stage-state-serialisation): convention 3 makes a stage's state a
-// value that can be cloned, but no state can be written to bytes or
-// restored from them.
-
 // TODO(clock-crossing-resampler-stage): convention 9 describes a stage that
 // crosses clocks, and none exists.
 
@@ -159,6 +160,7 @@ mod cursor;
 mod frames;
 mod pieces;
 mod planar;
+pub mod saved;
 #[cfg(test)]
 mod tests;
 

@@ -14,6 +14,7 @@ SRCS = [
     "src/lib.rs",
     "src/pieces.rs",
     "src/planar.rs",
+    "src/saved.rs",
     "src/tests.rs",
 ]
 

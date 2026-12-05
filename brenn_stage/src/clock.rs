@@ -5,6 +5,7 @@
 //! never an epoch, a clock identity or a rate. Plain data; nothing here
 //! allocates.
 
+use crate::saved::{Put, Refused, Take};
 use crate::{Span, StreamKey};
 use core::fmt;
 use core::num::NonZeroU32;
@@ -324,4 +325,56 @@ impl<const N: usize> ClockEpochs<N> {
             .find(|(c, _)| *c == clock)
             .map(|&(_, epoch)| epoch)
     }
+
+    /// Saves the table after its mark: the count of clocks stated, then each
+    /// clock's identity and its epoch's, in the order they were first
+    /// stated, as [`saved`](crate::saved) states.
+    ///
+    /// It reads no clock: the identities are written as the table holds them.
+    pub fn save(&self, put: &mut Put<'_>) {
+        put.mark(CLOCK_EPOCHS_MARK);
+        put.usize(self.entries.iter().flatten().count());
+        for (clock, epoch) in self.entries.iter().flatten() {
+            put.u32(clock.0);
+            put.epoch(*epoch);
+        }
+    }
+
+    /// Restores a table [`ClockEpochs::save`] saved, in place of what this
+    /// one holds. Refuses another mark, bytes that end early, more clocks
+    /// than `N` and a clock stated twice, changing nothing.
+    ///
+    /// Each clock restored is in the epoch it was in when saved; the table
+    /// does not ask whether that is still so.
+    pub fn restore(&mut self, take: &mut Take<'_>) -> Result<(), Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(CLOCK_EPOCHS_MARK)?;
+        let count = ahead.usize("count of clocks")?;
+        if count > N {
+            return Err(Refused::Value {
+                what: "count of clocks",
+            });
+        }
+        let mut entries = [None; N];
+        for slot in 0..count {
+            let clock = ClockId(ahead.u32()?);
+            let epoch = ahead.epoch()?;
+            if entries[..slot]
+                .iter()
+                .flatten()
+                .any(|(c, _): &(ClockId, EpochId)| *c == clock)
+            {
+                return Err(Refused::Value {
+                    what: "clock stated twice",
+                });
+            }
+            entries[slot] = Some((clock, epoch));
+        }
+        *take = ahead;
+        self.entries = entries;
+        Ok(())
+    }
 }
+
+/// [`ClockEpochs`]' mark in saved bytes.
+const CLOCK_EPOCHS_MARK: u32 = u32::from_le_bytes(*b"cep1");
