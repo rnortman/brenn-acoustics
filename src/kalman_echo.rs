@@ -262,9 +262,13 @@ pub const BLOCK: usize = crate::reference_spectra::BLOCK;
 
 /// The bins kept of a transform of real samples.
 const BINS: usize = BLOCK + 1;
-/// The most microphones, and the most partitions, a microphone's.
+/// The most microphones a canceller is built with.
 const MAX_MICS: usize = 64;
-const MAX_PARTITIONS: usize = crate::kalman_mic::MAX_PARTITIONS;
+
+/// The most partitions a canceller is built with: [`KalmanConfig::partitions`]
+/// above it is refused, so the longest path modelled is `MAX_PARTITIONS *
+/// BLOCK` frames.
+pub const MAX_PARTITIONS: usize = crate::kalman_mic::MAX_PARTITIONS;
 
 /// How a [`KalmanCanceller`] is built. There is no default; the setting the
 /// crate's tests hold it at, for a nominal 16 kHz and samples of full scale
@@ -2161,6 +2165,24 @@ mod tests {
             );
         }
         assert!(with(64, 64, 0.99999).is_none());
+    }
+
+    #[test]
+    fn max_partitions_is_the_most_a_canceller_is_built_with() {
+        let with = |partitions| {
+            KalmanCanceller::new(KalmanConfig {
+                mics: 1,
+                partitions,
+                drift: 0.5,
+            })
+        };
+        assert!(with(MAX_PARTITIONS).is_ok());
+        assert_eq!(
+            with(MAX_PARTITIONS + 1).err(),
+            Some(KalmanError::PartitionsOutOfRange {
+                partitions: MAX_PARTITIONS + 1
+            })
+        );
     }
 
     /// At 1, 3 and 64 partitions: a filter set to the exact paths reads back
