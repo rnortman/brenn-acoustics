@@ -11,33 +11,69 @@ SRCS = [
     "src/activity.rs",
     "src/array.rs",
     "src/beam.rs",
+    "src/beam_design.rs",
+    "src/buffer.rs",
+    "src/calibration.rs",
+    "src/complex64.rs",
     "src/delay.rs",
+    "src/direction_tally.rs",
     "src/doa.rs",
     "src/echo.rs",
     "src/fft.rs",
     "src/filter.rs",
+    "src/filter_bank.rs",
     "src/kalman_echo.rs",
+    "src/kalman_mic.rs",
     "src/level.rs",
+    "src/likeness.rs",
     "src/lib.rs",
+    "src/mvdr.rs",
+    "src/noise.rs",
+    "src/pair_response.rs",
+    "src/pair_spectra.rs",
+    "src/reference_spectra.rs",
+    "src/region.rs",
+    "src/sidelobe.rs",
+    "src/sidelobe_noise.rs",
+    "src/spectrum.rs",
+    "src/speech_direction.rs",
     "src/stage_io.rs",
+    "src/superdirective.rs",
     "src/test_signals.rs",
+    "src/vad.rs",
+    "src/vec3.rs",
+    "src/windows.rs",
 ]
 
-# The stages held to allocating nothing per call. Each has a test binary of
-# its own, `:<stage>_no_alloc_test` with root `tests/<stage>_no_alloc.rs`,
-# since a counting global allocator needs one; the binaries share
-# NO_ALLOC_SHARED.
+# The stages and blocks held to allocating nothing per call. Each has a test
+# binary of its own, `:<stage>_no_alloc_test` with root
+# `tests/<stage>_no_alloc.rs`, since a counting global allocator needs one;
+# the binaries share NO_ALLOC_SHARED.
 NO_ALLOC = [
     "activity",
     "beam",
+    "direction_tally",
     "doa",
     "kalman",
+    "kalman_mic",
     "level",
+    "mvdr",
+    "noise",
+    "pair_response",
+    "pair_spectra",
+    "reference_spectra",
+    "sidelobe",
+    "sidelobe_noise",
+    "speech_direction",
+    "superdirective",
+    "transform",
+    "vad",
 ]
 
 NO_ALLOC_SHARED = [
     "tests/counting_alloc/mod.rs",
     "tests/signals/mod.rs",
+    "tests/spans/mod.rs",
 ]
 
 exports_files(

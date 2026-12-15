@@ -8,6 +8,7 @@
 
 mod counting_alloc;
 mod signals;
+mod spans;
 
 use brenn_acoustics::array::LineArray;
 use brenn_acoustics::beam::{FixedBeams, SelectedBeam, Selection, Selector};
@@ -15,14 +16,13 @@ use brenn_acoustics::doa::Reading;
 use brenn_stage::saved::{Put, Take};
 use brenn_stage::{Message, Pieces, Planar, PlanarMut, Span, StreamKey};
 use signals::noise;
+use spans::in_spans;
 
 #[global_allocator]
 static GLOBAL: counting_alloc::Counting = counting_alloc::Counting;
 
 const MICS: usize = 4;
 const LEN: usize = 3000;
-/// Spans of uneven length, used in turn.
-const SPANS: [usize; 4] = [1, 333, 97, 600];
 /// Where the stream is lost and taken up again.
 const LOST_AT: usize = 1500;
 /// The most frames in a piece the source and the sink hand out.
@@ -34,20 +34,6 @@ fn array() -> LineArray {
 
 fn mics() -> Vec<Vec<f32>> {
     (0..MICS).map(|m| noise(LEN, 0.1, 1 + m as u64)).collect()
-}
-
-/// Calls `step` over `[from, to)` in spans of the lengths of [`SPANS`] in
-/// turn.
-fn in_spans(from: usize, to: usize, mut step: impl FnMut(Span)) {
-    let mut at = from;
-    for len in SPANS.iter().cycle() {
-        if at >= to {
-            break;
-        }
-        let end = (at + len).min(to);
-        step(Span::new(at as u64, end as u64).unwrap());
-        at = end;
-    }
 }
 
 #[test]

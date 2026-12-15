@@ -1,53 +1,7 @@
 //! A radix-2 complex FFT and its inverse, in scalar `f32`.
 
+use crate::spectrum::Complex;
 use std::f32::consts::PI;
-
-/// A complex number in rectangular form.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Complex {
-    pub(crate) re: f32,
-    pub(crate) im: f32,
-}
-
-impl Complex {
-    pub(crate) const ZERO: Complex = Complex { re: 0.0, im: 0.0 };
-
-    pub(crate) fn new(re: f32, im: f32) -> Complex {
-        Complex { re, im }
-    }
-
-    pub(crate) fn conj(self) -> Complex {
-        Complex::new(self.re, -self.im)
-    }
-
-    pub(crate) fn mul(self, other: Complex) -> Complex {
-        Complex::new(
-            self.re * other.re - self.im * other.im,
-            self.re * other.im + self.im * other.re,
-        )
-    }
-
-    pub(crate) fn add(self, other: Complex) -> Complex {
-        Complex::new(self.re + other.re, self.im + other.im)
-    }
-
-    pub(crate) fn sub(self, other: Complex) -> Complex {
-        Complex::new(self.re - other.re, self.im - other.im)
-    }
-
-    pub(crate) fn scale(self, factor: f32) -> Complex {
-        Complex::new(self.re * factor, self.im * factor)
-    }
-
-    pub(crate) fn norm(self) -> f32 {
-        self.re.hypot(self.im)
-    }
-
-    /// `re^2 + im^2`.
-    pub(crate) fn norm_sqr(self) -> f32 {
-        self.re * self.re + self.im * self.im
-    }
-}
 
 /// The inverse transform, in place, scaled by `1 / N`, so that it undoes
 /// [`Fft::forward`] up to rounding.
@@ -69,18 +23,24 @@ impl Fft {
     /// The transforms of length `len`. Panics unless `len` is a power of
     /// two.
     pub(crate) fn new(len: usize) -> Fft {
+        Fft::try_new(len).expect("the allocator refused an FFT's twiddles")
+    }
+
+    /// The transforms of length `len`, or `None` when the allocator refuses
+    /// its `len / 2` twiddles. Panics unless `len` is a power of two.
+    pub(crate) fn try_new(len: usize) -> Option<Fft> {
         assert!(
             len.is_power_of_two(),
             "FFT length {len} is not a power of two"
         );
         let step = -2.0 * PI / len as f32;
-        let twiddles = (0..len / 2)
-            .map(|j| {
-                let (sin, cos) = (step * j as f32).sin_cos();
-                Complex::new(cos, sin)
-            })
-            .collect();
-        Fft { len, twiddles }
+        let mut twiddles = Vec::new();
+        twiddles.try_reserve_exact(len / 2).ok()?;
+        twiddles.extend((0..len / 2).map(|j| {
+            let (sin, cos) = (step * j as f32).sin_cos();
+            Complex::new(cos, sin)
+        }));
+        Some(Fft { len, twiddles })
     }
 
     /// The forward transform, in place:
@@ -143,24 +103,7 @@ impl Fft {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The transform computed from its definition, in `f64`.
-    fn by_definition(input: &[Complex], sign: f64) -> Vec<(f64, f64)> {
-        let n = input.len();
-        (0..n)
-            .map(|k| {
-                input
-                    .iter()
-                    .enumerate()
-                    .fold((0.0, 0.0), |(re, im), (t, x)| {
-                        let angle = sign * 2.0 * std::f64::consts::PI * (k * t) as f64 / n as f64;
-                        let (s, c) = angle.sin_cos();
-                        let (xr, xi) = (f64::from(x.re), f64::from(x.im));
-                        (re + xr * c - xi * s, im + xr * s + xi * c)
-                    })
-            })
-            .collect()
-    }
+    use crate::test_signals::dft;
 
     fn signal(n: usize) -> Vec<Complex> {
         (0..n)
@@ -177,7 +120,7 @@ mod tests {
             let input = signal(n);
             let mut data = input.clone();
             Fft::new(n).forward(&mut data);
-            let expected = by_definition(&input, -1.0);
+            let expected = dft(&input, -1.0);
             let tolerance = 1e-4 * n as f64;
             for (k, (got, want)) in data.iter().zip(&expected).enumerate() {
                 assert!(
@@ -195,7 +138,7 @@ mod tests {
         let input = signal(n);
         let mut data = input.clone();
         inverse(&mut data);
-        let expected = by_definition(&input, 1.0);
+        let expected = dft(&input, 1.0);
         for (k, (got, want)) in data.iter().zip(&expected).enumerate() {
             let (want_re, want_im) = (want.0 / n as f64, want.1 / n as f64);
             assert!(

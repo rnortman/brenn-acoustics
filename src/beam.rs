@@ -6,8 +6,8 @@
 //! time. [`Selector`] takes direction readings, a [`crate::doa::Direction`]'s
 //! or any other's, and decides which beam of a fixed set the dominant source
 //! is on. [`SelectedBeam`] puts out one beam of a fixed set and moves to
-//! another, with a fade, when it is told. Angles and channels follow the
-//! conventions of [`crate::array`].
+//! another, with a fade, when it is told. Angles and channels are those of
+//! [`crate::array::LineArray`].
 //!
 //! **Clocks.** [`FixedBeams`] and [`SelectedBeam`] take one input stream, so
 //! one clock: every microphone channel is a channel of it, and the array's
@@ -30,11 +30,10 @@
 
 use crate::array::LineArray;
 use crate::doa::Reading;
-use crate::stage_io::{all_finite, copy_from};
+use crate::filter_bank::{Bank, BankError};
 use brenn_stage::saved::{Put, Refused, Take};
 use brenn_stage::{
-    Cursor, FrameSink, FrameSource, Message, MessageSink, Span, SpanError, Timing, check_held,
-    check_room, write_with,
+    FrameSink, FrameSource, Message, MessageSink, Span, SpanError, Timing, write_with,
 };
 use std::f64::consts::PI;
 use std::fmt;
@@ -43,9 +42,6 @@ use std::ops::Range;
 /// Half the length of a fractional-delay filter, in frames: the windowed
 /// sinc is zero from this far either side of its delay.
 const HALF_WIDTH: usize = 16;
-
-/// The most microphone frames a beam stage takes into its history at a time.
-const STEP: usize = 256;
 
 /// Why a beam stage refused its configuration, an operation or its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +122,17 @@ impl From<SpanError> for BeamError {
     }
 }
 
+impl From<BankError> for BeamError {
+    fn from(error: BankError) -> BeamError {
+        match error {
+            BankError::MicCount { expected, got } => BeamError::MicCount { expected, got },
+            BankError::OutputCount { expected, got } => BeamError::OutputCount { expected, got },
+            BankError::Span(error) => BeamError::Span(error),
+            BankError::NonFinite => BeamError::NonFinite,
+        }
+    }
+}
+
 /// Delay-and-sum beams, consumed in spans of the microphones' frames.
 ///
 /// With `M` microphones `spacing` frames apart, the beam steered to angle
@@ -198,6 +205,8 @@ impl From<SpanError> for BeamError {
 #[derive(Clone, Debug)]
 pub struct FixedBeams {
     bank: Bank,
+    /// The array's spacing, in frames.
+    spacing: f64,
     angles: Vec<f32>,
 }
 
@@ -207,7 +216,8 @@ impl FixedBeams {
     /// `[0, pi]`.
     pub fn new(array: LineArray, angles: &[f32]) -> Result<FixedBeams, BeamError> {
         Ok(FixedBeams {
-            bank: Bank::new(array, angles)?,
+            bank: steered_bank(array, angles)?,
+            spacing: f64::from(array.spacing()),
             angles: angles.to_vec(),
         })
     }
@@ -241,7 +251,7 @@ impl FixedBeams {
         if !angle_in_range(angle) {
             return Err(BeamError::AngleOutOfRange { index: beam });
         }
-        self.bank.steer(beam, angle);
+        steer(&mut self.bank, self.spacing, beam, angle);
         self.angles[beam] = angle;
         Ok(())
     }
@@ -267,15 +277,7 @@ impl FixedBeams {
         span: Span,
         out: &mut (impl FrameSink<f32> + ?Sized),
     ) -> Result<Span, BeamError> {
-        if span.is_empty() {
-            return Ok(self.bank.nothing_written(span.start()));
-        }
-        let beams = self.bank.beams;
-        let written = self.bank.check(mics, span, out, beams)?;
-        self.bank.consume(mics, span, |bank, steps, first| {
-            write_beams(bank, out, steps, first)
-        });
-        Ok(written)
+        Ok(self.bank.process_beams(mics, span, out)?)
     }
 
     /// States a discontinuity: frames after the last frame consumed that the
@@ -291,10 +293,7 @@ impl FixedBeams {
     /// Refuses an output of other than [`FixedBeams::beams`] channels, and an
     /// output without room for the waiting frames, before anything changes.
     pub fn lost(&mut self, out: &mut (impl FrameSink<f32> + ?Sized)) -> Result<Span, BeamError> {
-        let written = self.bank.check_lost(out, self.bank.beams)?;
-        self.bank
-            .flush(|bank, steps, first| write_beams(bank, out, steps, first));
-        Ok(written)
+        Ok(self.bank.lost_beams(out)?)
     }
 
     /// Saves the state, as `brenn_stage::saved` states: the counts of beams
@@ -307,17 +306,12 @@ impl FixedBeams {
     /// they were counting in; the bytes name no stream and no epoch.
     pub fn save(&self, put: &mut Put<'_>) {
         let bank = &self.bank;
-        let (history, width) = (2 * bank.lag, bank.width());
         put.mark(FIXED_BEAMS_MARK);
         put.usize(bank.beams);
         put.usize(bank.mics);
         put.usize(bank.lag);
         put.f32s(&self.angles);
-        for m in 0..bank.mics {
-            put.f32s(&bank.lines[m * width..m * width + history]);
-        }
-        put.usize(bank.waiting);
-        bank.cursor.save(put);
+        bank.save_history(put);
     }
 
     /// Restores a state [`FixedBeams::save`] saved into this one, built over
@@ -325,7 +319,8 @@ impl FixedBeams {
     /// each beam steered to its saved angle, and the same frames written.
     /// Refuses, changing nothing: another mark, bytes that end early,
     /// another count of beams or microphones, another lag, an angle not
-    /// finite or outside `[0, pi]`, and more frames waiting than the lag.
+    /// finite or outside `[0, pi]`, more frames waiting than the lag, and
+    /// frames waiting beyond the saved cursor's end or with it not anchored.
     /// Allocates nothing.
     ///
     /// The microphones handed next continue the saved stream in the saved
@@ -352,47 +347,20 @@ impl FixedBeams {
         if !angles.iter().all(angle_in_range) {
             return Err(Refused::Value { what: "angle" });
         }
-        let lines = ahead.f32s(mics * 2 * lag)?;
-        let waiting = ahead.usize("frames waiting")?;
-        if waiting > lag {
-            return Err(Refused::Value {
-                what: "frames waiting",
-            });
-        }
-        let mut cursor = Cursor::new();
-        cursor.restore(&mut ahead)?;
+        let history = self.bank.take_history(&mut ahead)?;
         *take = ahead;
 
         angles.copy_to(&mut self.angles);
         for (b, angle) in angles.iter().enumerate() {
-            self.bank.steer(b, angle);
+            steer(&mut self.bank, self.spacing, b, angle);
         }
-        let (history, width) = (2 * lag, self.bank.width());
-        for (i, value) in lines.iter().enumerate() {
-            self.bank.lines[(i / history) * width + i % history] = value;
-        }
-        self.bank.waiting = waiting;
-        self.bank.cursor = cursor;
+        self.bank.restore_history(history);
         Ok(())
     }
 }
 
 /// [`FixedBeams`]' mark in saved bytes.
 const FIXED_BEAMS_MARK: u32 = u32::from_le_bytes(*b"fxb1");
-
-/// Writes every beam of `bank` at the history positions `steps` into `out`,
-/// from frame `first` on.
-fn write_beams(
-    bank: &Bank,
-    out: &mut (impl FrameSink<f32> + ?Sized),
-    steps: Range<usize>,
-    first: u64,
-) {
-    let span = Span::from_len(first, steps.len() as u64).expect("frames written within the input");
-    for b in 0..bank.beams {
-        write_with(out, b, span, |i| bank.sample(b, steps.start + i));
-    }
-}
 
 /// A decision of [`Selector`]: the beam it moved to and the beam it left,
 /// indices into the angles it was built with. The body of a [`Message`]
@@ -636,7 +604,7 @@ impl SelectedBeam {
     /// broadside, nothing consumed. Refuses what [`FixedBeams::new`] refuses
     /// and a `fade` of 0.
     pub fn new(array: LineArray, angles: &[f32], fade: usize) -> Result<SelectedBeam, BeamError> {
-        let bank = Bank::new(array, angles)?;
+        let bank = steered_bank(array, angles)?;
         if fade == 0 {
             return Err(BeamError::FadeOutOfRange { fade });
         }
@@ -766,231 +734,35 @@ impl Mix<'_> {
     }
 }
 
-/// The filters and history of a set of beams, and the stage's place in its
-/// input: what [`FixedBeams`] and [`SelectedBeam`] share.
-#[derive(Clone, Debug)]
-struct Bank {
-    mics: usize,
-    beams: usize,
-    spacing: f64,
-    lag: usize,
-    /// `2 * lag + 1`.
-    taps: usize,
-    /// For beam `b` and microphone `m`, the filter divided by `M` and
-    /// reversed, at `(b * mics + m) * taps`: entry `j` is
-    /// `h[taps - 1 - j] / M`.
-    filters: Vec<f32>,
-    /// Per microphone, at `m * (2 * lag + STEP)`: its last `2 * lag` frames
-    /// consumed, oldest first, zero before the anchor; during a step the
-    /// step's frames follow them.
-    lines: Vec<f32>,
-    /// Frames consumed since the anchor whose output is not yet written: at
-    /// most `lag`.
-    waiting: usize,
-    cursor: Cursor,
+/// A bank of delay-and-sum beams at `angles` for `array`, with
+/// `lag = ceil((M - 1) * spacing / 2) + HALF_WIDTH`. Refuses what
+/// [`check_angles`] refuses.
+fn steered_bank(array: LineArray, angles: &[f32]) -> Result<Bank, BeamError> {
+    check_angles(angles)?;
+    let mics = array.mics();
+    let spacing = f64::from(array.spacing());
+    let centre = (mics - 1) as f64 / 2.0;
+    let lag = (centre * spacing).ceil() as usize + HALF_WIDTH;
+    let mut bank = Bank::new(mics, angles.len(), lag);
+    for (b, &angle) in angles.iter().enumerate() {
+        steer(&mut bank, spacing, b, angle);
+    }
+    Ok(bank)
 }
 
-impl Bank {
-    fn new(array: LineArray, angles: &[f32]) -> Result<Bank, BeamError> {
-        check_angles(angles)?;
-        let mics = array.mics();
-        let spacing = f64::from(array.spacing());
-        let centre = (mics - 1) as f64 / 2.0;
-        let lag = (centre * spacing).ceil() as usize + HALF_WIDTH;
-        let taps = 2 * lag + 1;
-        let mut bank = Bank {
-            mics,
-            beams: angles.len(),
-            spacing,
-            lag,
-            taps,
-            filters: vec![0.0; angles.len() * mics * taps],
-            lines: vec![0.0; mics * (2 * lag + STEP)],
-            waiting: 0,
-            cursor: Cursor::new(),
-        };
-        for (b, &angle) in angles.iter().enumerate() {
-            bank.steer(b, angle);
+// TODO(line-stages-read-no-calibration): these filters state a delay per microphone and read no `Calibration`; design them to state a gain and a phase per frequency.
+/// Computes beam `beam`'s filters in `bank` for `angle`, on a line of
+/// microphones `spacing` frames apart: each the fractional delay
+/// `lag + (m - (M - 1) / 2) * spacing * cos(angle)`, divided by `M`.
+fn steer(bank: &mut Bank, spacing: f64, beam: usize, angle: f32) {
+    let (mics, taps, lag) = (bank.mics, bank.taps(), bank.lag);
+    let centre = (mics - 1) as f64 / 2.0;
+    let cos = f64::from(angle).cos();
+    for (m, filter) in bank.filters_mut(beam).chunks_exact_mut(taps).enumerate() {
+        let delay = lag as f64 + (m as f64 - centre) * spacing * cos;
+        for (h, k) in filter.iter_mut().zip((0..taps).rev()) {
+            *h = (fractional_delay_tap(k as f64 - delay) / mics as f64) as f32;
         }
-        Ok(bank)
-    }
-
-    fn timing(&self) -> Timing {
-        Timing {
-            lag: self.lag as u64,
-            context: self.lag as u64,
-        }
-    }
-
-    /// The length of a history line.
-    fn width(&self) -> usize {
-        2 * self.lag + STEP
-    }
-
-    /// Computes beam `beam`'s filters for `angle` in place.
-    fn steer(&mut self, beam: usize, angle: f32) {
-        let (mics, taps, lag, spacing) = (self.mics, self.taps, self.lag, self.spacing);
-        let centre = (mics - 1) as f64 / 2.0;
-        let cos = f64::from(angle).cos();
-        let filters = &mut self.filters[beam * mics * taps..(beam + 1) * mics * taps];
-        for (m, filter) in filters.chunks_exact_mut(taps).enumerate() {
-            let delay = lag as f64 + (m as f64 - centre) * spacing * cos;
-            for (h, k) in filter.iter_mut().zip((0..taps).rev()) {
-                *h = (fractional_delay_tap(k as f64 - delay) / mics as f64) as f32;
-            }
-        }
-    }
-
-    /// The frame written next: the first frame waiting when anchored, else
-    /// `start`, where the next span anchors.
-    fn next_written(&self, start: u64) -> u64 {
-        if self.cursor.anchored() {
-            self.cursor.end() - self.waiting as u64
-        } else {
-            start
-        }
-    }
-
-    /// The empty span at the frame written next, for a span from `start`.
-    fn nothing_written(&self, start: u64) -> Span {
-        let next = self.next_written(start);
-        Span::new(next, next).expect("an empty span")
-    }
-
-    /// Checks a span to consume, as the stages' `process` documents, and
-    /// returns the span it writes.
-    fn check(
-        &self,
-        mics: &(impl FrameSource<f32> + ?Sized),
-        span: Span,
-        out: &(impl FrameSink<f32> + ?Sized),
-        outputs: usize,
-    ) -> Result<Span, BeamError> {
-        if mics.channels() != self.mics {
-            return Err(BeamError::MicCount {
-                expected: self.mics,
-                got: mics.channels(),
-            });
-        }
-        if out.channels() != outputs {
-            return Err(BeamError::OutputCount {
-                expected: outputs,
-                got: out.channels(),
-            });
-        }
-        self.cursor.check(span)?;
-        check_held(mics, span)?;
-        let count = (self.waiting as u64)
-            .saturating_add(span.len())
-            .saturating_sub(self.lag as u64);
-        let written = Span::from_len(self.next_written(span.start()), count)
-            .expect("the frames written end within the span");
-        check_room(out, written)?;
-        if !all_finite(mics, self.mics, span) {
-            return Err(BeamError::NonFinite);
-        }
-        Ok(written)
-    }
-
-    /// Checks an output for the waiting frames, as the stages' `lost`
-    /// documents, and returns their span.
-    fn check_lost(
-        &self,
-        out: &(impl FrameSink<f32> + ?Sized),
-        outputs: usize,
-    ) -> Result<Span, BeamError> {
-        if out.channels() != outputs {
-            return Err(BeamError::OutputCount {
-                expected: outputs,
-                got: out.channels(),
-            });
-        }
-        let end = self.cursor.end();
-        let written =
-            Span::new(end - self.waiting as u64, end).expect("the waiting frames end the input");
-        check_room(out, written)?;
-        Ok(written)
-    }
-
-    /// Consumes a checked `span` of `mics`, handing `emit` each step's
-    /// history positions to write and the frame of the first.
-    fn consume(
-        &mut self,
-        mics: &(impl FrameSource<f32> + ?Sized),
-        span: Span,
-        emit: impl FnMut(&Bank, Range<usize>, u64),
-    ) {
-        let start = span.start();
-        let next = self.next_written(start);
-        self.run(
-            next,
-            span.len(),
-            |m, offset, line| {
-                let piece =
-                    Span::from_len(start + offset, line.len() as u64).expect("a piece of the span");
-                copy_from(mics, m, piece, line);
-            },
-            emit,
-        );
-        self.cursor.advance(span);
-    }
-
-    /// Writes the waiting frames through `emit` with zeros after them,
-    /// clears the history and un-anchors.
-    fn flush(&mut self, emit: impl FnMut(&Bank, Range<usize>, u64)) {
-        if self.waiting > 0 {
-            let next = self.cursor.end() - self.waiting as u64;
-            self.run(next, self.lag as u64, |_, _, line| line.fill(0.0), emit);
-        }
-        self.lines.fill(0.0);
-        self.waiting = 0;
-        self.cursor.lost();
-    }
-
-    /// Takes `len` frames into the history in steps, each step's frames of
-    /// microphone `m` from `input(m, offset, line)`, and hands `emit` the
-    /// positions whose output falls at or after the anchor and the frame of
-    /// the first, which is `next` for the first step.
-    fn run(
-        &mut self,
-        mut next: u64,
-        len: u64,
-        mut input: impl FnMut(usize, u64, &mut [f32]),
-        mut emit: impl FnMut(&Bank, Range<usize>, u64),
-    ) {
-        let (lag, width, history) = (self.lag, self.width(), 2 * self.lag);
-        let mut done = 0;
-        while done < len {
-            let take = (STEP as u64).min(len - done) as usize;
-            for m in 0..self.mics {
-                let line = &mut self.lines[m * width..(m + 1) * width];
-                input(m, done, &mut line[history..history + take]);
-            }
-            let skip = (lag - self.waiting).min(take);
-            self.waiting = (self.waiting + take).min(lag);
-            emit(self, skip..take, next);
-            next += (take - skip) as u64;
-            for m in 0..self.mics {
-                self.lines[m * width..m * width + history + take].copy_within(take.., 0);
-            }
-            done += take as u64;
-        }
-    }
-
-    /// Beam `b`'s output for the step frame at position `t`: its filter over
-    /// the history from `t`.
-    fn sample(&self, b: usize, t: usize) -> f32 {
-        let beam = &self.filters[b * self.mics * self.taps..(b + 1) * self.mics * self.taps];
-        beam.chunks_exact(self.taps)
-            .zip(self.lines.chunks_exact(self.width()))
-            .map(|(filter, line)| {
-                filter
-                    .iter()
-                    .zip(&line[t..t + self.taps])
-                    .map(|(h, x)| h * x)
-                    .sum::<f32>()
-            })
-            .sum()
     }
 }
 

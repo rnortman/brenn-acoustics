@@ -56,9 +56,16 @@ host, and the gate never will.
   `tests/counting_alloc/mod.rs` and the signals of `tests/signals/mod.rs`, as
   `tests/kalman_no_alloc.rs`; it joins by its name in `NO_ALLOC` in
   `BUILD.bazel`, which declares the binary and names it to the Cargo and
-  format checks. `activity`, `kalman_echo`,
-  `beam` and `doa` are on the protocol; `echo`, `filter` and `delay` are
-  still on slice interfaces.
+  format checks. `activity`, `kalman_echo`, `reference_spectra`,
+  `kalman_mic`, `beam`, `doa`, `superdirective`, `noise`, `mvdr`, `sidelobe_noise`, `sidelobe`, `vad`, `speech_direction`, `pair_spectra`, `direction_tally` and
+  `spectrum`'s block transform are on the protocol; `echo`, `filter` and `delay` are
+  still on slice interfaces. `pair_spectra` holds no cursor, in place of
+  convention 6, `direction_tally` takes groups' spans and sums and no
+  frames, and `reference_spectra` hands a tail for the frames its
+  discontinuity operation flushes, beside convention 10, and `kalman_mic`
+  reads and writes one channel of a source and a sink and takes its working
+  space as a resource beside its state; each states it in its
+  documentation.
 - Clocks, in the terms of `brenn_stage`'s module documentation (clock,
   epoch, stream, break). Every public type and every function through which
   audio frames or time pass states in its documentation its assumptions

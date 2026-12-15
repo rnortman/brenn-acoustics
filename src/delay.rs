@@ -18,7 +18,8 @@
 use std::f32::consts::PI;
 use std::fmt;
 
-use crate::fft::{self, Complex, Fft};
+use crate::fft::{self, Fft};
+use crate::spectrum::Complex;
 
 /// Narrowing steps of the fractional search, and points per step. Each step
 /// keeps a quarter of the interval, so eight steps resolve the peak to about

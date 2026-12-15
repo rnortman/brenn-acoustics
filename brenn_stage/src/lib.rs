@@ -72,12 +72,13 @@
 //!
 //! # Conventions
 //!
-//! 1. Bulk data is a stream's frames: what a [`Span`] indexes. It reaches a
-//!    stage through [`FrameSource`] and leaves through [`FrameSink`], and by
-//!    no other route. A stage reads only the span it is called with. A
-//!    stage's parameters and priors are not bulk data, whatever their size:
-//!    they are set and read through operations on its state, which may take
-//!    and fill slices.
+//! 1. Bulk data is a stream's frames: what a [`Span`] indexes. Frames reach a
+//!    stage through [`FrameSource`] and leave through [`FrameSink`]; the
+//!    transform of a block of frames crosses as convention 10 says; and bulk
+//!    data crosses by no other route. A stage reads only the span it is
+//!    called with. A stage's parameters and priors are not bulk data,
+//!    whatever their size: they are set and read through operations on its
+//!    state, which may take and fill slices.
 //! 2. A stage's output stream is on its input's clock, in its input's epoch,
 //!    and keeps its indices: output frame `n` describes input frame `n`. A
 //!    stage that crosses clocks is the one exception and is a different kind
@@ -137,6 +138,25 @@
 //!    output holds it. A stage of this kind is how a stream on one clock
 //!    reaches a stage whose other inputs are on another; no argument of a
 //!    single-clock stage does it. None exists yet.
+//! 10. A stage may hand out, or take, the transform of a block of a stream's
+//!     frames. It is bulk data of a second kind, and is not a message. It is
+//!     stamped with the stream and the span of the frames it was computed
+//!     from, on that stream's clock, in that stream's epoch; it names no
+//!     epoch, as a message names none. It is lent for the length of one call:
+//!     a taker keeps only what it copies. A producer hands each block it
+//!     completes once, in order, to a function its caller passes; it states
+//!     where a block is handed relative to the block's frames and messages,
+//!     and that it hands nothing for frames its discontinuity operation
+//!     flushes or drops. A producer that must run without allocating owns
+//!     the memory it lends from its creation and states the most blocks a
+//!     call hands; that is such a producer's property and not a rule for
+//!     transforms. A quantity per bin that describes the same block, a power
+//!     for one, may be handed beside the transform under the same lending. A
+//!     taker consumes blocks in order as convention 6 says of spans: a block
+//!     that does not start where the last ended is refused, a refusal changes
+//!     nothing, and the taker has a discontinuity operation. The type that
+//!     carries a transform is the algorithm crate's, since this crate has no
+//!     sample type.
 //!
 //! A stage checks its sources' [`FrameSource::channels`] and
 //! [`FrameSource::held`], and its sink's [`FrameSink::room`], before it

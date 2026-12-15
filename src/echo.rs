@@ -307,6 +307,7 @@ impl Canceller {
     }
 }
 
+// TODO(reuse-third-copy-of-filled-allocation-helper): use `buffer::filled`.
 /// `len` zeros, or `None` when the allocator refuses them.
 fn zeros(len: usize) -> Option<Vec<f32>> {
     let mut buffer = Vec::new();

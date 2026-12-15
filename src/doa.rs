@@ -3,8 +3,8 @@
 //! [`Direction`] estimates it at a fixed interval from the microphones'
 //! frames. It is a stage on the stage protocol, the `brenn_stage` crate: it
 //! reads the microphones through a [`FrameSource`] and reports each reading
-//! as a [`Message`]. Angles and channels follow the conventions of
-//! [`crate::array`].
+//! as a [`Message`]. Angles and channels are those of
+//! [`crate::array::LineArray`].
 //!
 //! "Frame" is the crate's unit of time, one sample instant, here as in
 //! [`crate::filter`] and [`crate::echo`]. The analysis length is a
@@ -22,7 +22,8 @@
 
 use crate::array::LineArray;
 use crate::delay::{spectrum_into, unit_phasor};
-use crate::fft::{Complex, Fft};
+use crate::fft::Fft;
+use crate::spectrum::Complex;
 use crate::stage_io::{all_finite, copy_from};
 use brenn_stage::{Cursor, FrameSource, Message, MessageSink, Span, SpanError, Timing, check_held};
 use std::f64::consts::PI;
@@ -129,7 +130,9 @@ impl From<SpanError> for DirectionError {
 /// independent from microphone to microphone about 0. The estimate is the
 /// candidate with the largest sum, moved between candidates by a parabola
 /// through its two neighbours when it has two and both lie below it,
-/// clamped to `[-1, 1]`; the angle is its arccosine.
+/// clamped to `[-1, 1]`; the angle is its arccosine. This search is
+/// [`crate::pair_response::LineScan`]'s, which a caller with spectra of its
+/// own, pairs to choose or a calibration uses in its place.
 ///
 /// **No estimate** when fewer than half the bins are used, which covers
 /// silence, or when the peak is below `min_peak`, which covers sound that is
@@ -172,6 +175,7 @@ impl From<SpanError> for DirectionError {
 /// transform's `window / 2` twiddles, `(M - 1) * window / 2` cross terms,
 /// `(M - 1) * G` phasors and `G` sums. A call emits at most
 /// `len / hop + 1` messages for a span of `len` frames, each a `Copy` body.
+// TODO(line-stages-read-no-calibration): the candidates' phasors are of the line's spacing alone and read no `Calibration`; take each microphone's stated phase out of the pairs' terms.
 #[derive(Clone, Debug)]
 pub struct Direction {
     mics: usize,
