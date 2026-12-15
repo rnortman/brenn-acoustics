@@ -278,6 +278,9 @@ make setup   # once per clone: wires the git hooks
 make check   # the gate
 ```
 
+On linux aarch64 the C toolchain has no pinned sysroot, so building the gate
+tools also needs the host's libc headers and libraries.
+
 `make help` lists every target. The two crates also have Cargo manifests, in
 one Cargo workspace rooted at `Cargo.toml`, for Cargo consumers; a test in
 the default check holds them to the Bazel build.

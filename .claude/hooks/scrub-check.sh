@@ -5,7 +5,7 @@
 # timeout also block: this gate never fails open.
 # An edit that breaks a file the scanner's build reads (MODULE.bazel,
 # .bazelversion, .bazelrc, tools/scrub and the like) blocks every later write,
-# the repairing one included; AGENTS.md (Gates) gives the recovery.
+# the repairing one included.
 set -u
 cd "$CLAUDE_PROJECT_DIR"
 exec bazel run --noshow_progress --ui_event_filters=-info \
